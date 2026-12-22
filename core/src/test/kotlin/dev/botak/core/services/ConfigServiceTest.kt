@@ -183,12 +183,12 @@ class ConfigServiceTest {
     // Typed accessors over application.conf
     // ------------------------------------------------------------------
 
-    /** The token issuer URL should match the value declared in `application.conf`. */
+    /** The TTS API URL should match the value declared in `application.conf`. */
     @Test
-    fun `getString returns token issuer url`() {
+    fun `getString returns tts api url`() {
         assertEquals(
-            "https://us-central1-tts-botak.cloudfunctions.net/token-issuer-function",
-            ConfigService.getString("tokenIssuerUrl"),
+            "https://texttospeech.googleapis.com",
+            ConfigService.getString("ttsApiUrl"),
         )
     }
 
@@ -440,6 +440,21 @@ class ConfigServiceTest {
         val loaded = ConfigService.loadUserSettings()
         assertEquals(TtsBackendId.GOOGLE, loaded.backend)
         assertTrue(loaded.backendVoices.isEmpty())
+        assertEquals("", loaded.googleApiKey)
+    }
+
+    /** Google Cloud API key round-trips through save and load. */
+    @Test
+    fun `googleApiKey round-trips through save and load`() {
+        val originalKey = ConfigService.userSettings.googleApiKey
+        try {
+            ConfigService.userSettings.googleApiKey = "test-api-key"
+            ConfigService.saveUserSettings()
+
+            assertEquals("test-api-key", ConfigService.loadUserSettings().googleApiKey)
+        } finally {
+            ConfigService.userSettings.googleApiKey = originalKey
+        }
     }
 
     /** Backend id and per-backend voice selections round-trip through save and load. */

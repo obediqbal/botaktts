@@ -79,6 +79,8 @@ object ConfigService {
      * @property backend Selected speech synthesis backend. Defaults to [TtsBackendId.GOOGLE].
      * @property backendVoices Last selected language and voice keyed by [TtsBackendId.name] so
      *   switching backends restores each backend's previous voice choice.
+     * @property googleApiKey User-supplied Google Cloud API key sent via `X-Goog-Api-Key`. Stored
+     *   locally in `settings.json`; defaults to empty.
      */
     data class UserSettings(
         var languageCode: String,
@@ -89,6 +91,7 @@ object ConfigService {
         var subtitlesEnabled: Boolean = false,
         var backend: TtsBackendId = TtsBackendId.GOOGLE,
         var backendVoices: MutableMap<String, VoiceSelection> = mutableMapOf(),
+        var googleApiKey: String = "",
     )
 
     /**
@@ -136,7 +139,8 @@ object ConfigService {
      * versions that showed subtitles in a window, and then to `false`. `backend` is optional and
      * defaults to [TtsBackendId.GOOGLE] when absent or unrecognized. `backendVoices` is optional
      * and must be a JSON object when present; entries missing textual `languageCode` or `voiceName`
-     * fields are skipped. Unknown fields (including the legacy subtitle window bounds) are ignored.
+     * fields are skipped. `googleApiKey` is optional and defaults to `""` when absent. Unknown
+     * fields (including the legacy subtitle window bounds) are ignored.
      *
      * @param root The root node of the settings JSON.
      * @return the settings described by [root].
@@ -189,20 +193,31 @@ object ConfigService {
                     ?: false,
             backend = backend,
             backendVoices = backendVoices,
+            googleApiKey = optional("googleApiKey")?.string("googleApiKey") ?: "",
         )
     }
 
     /**
-     * Persists the current [userSettings] to the settings file as pretty-printed JSON.
+     * Persists the current [userSettings] to the settings file as pretty-printed JSON and restricts
+     * file permissions to the current owner where supported (since it may contain an API key).
      * Failures are logged but not rethrown.
      */
     fun saveUserSettings() {
         try {
             objectMapper.writerWithDefaultPrettyPrinter().writeValue(settingsFile, userSettings)
+            restrictToOwner(settingsFile)
             LOGGER.info("Saved user settings to ${settingsFile.absolutePath}")
         } catch (e: Exception) {
             LOGGER.error("Failed to save user settings: ${e.message}")
         }
+    }
+
+    /** Tightens [file] permissions so only the owning user can read or write it. */
+    private fun restrictToOwner(file: File) {
+        file.setReadable(false, false)
+        file.setReadable(true, true)
+        file.setWritable(false, false)
+        file.setWritable(true, true)
     }
 
     /** Returns the string value at [key] from the reference configuration. */
