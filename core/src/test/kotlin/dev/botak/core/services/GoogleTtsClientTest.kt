@@ -138,7 +138,7 @@ class GoogleTtsClientTest {
             assertEquals(400, ex.httpCode)
             assertEquals("INVALID_ARGUMENT", ex.status)
             assertEquals("This voice does not support pitch parameters at this time.", ex.message)
-            assertEquals(true, TTSService.shouldRetryWithNeutralPitch(ex))
+            assertEquals(true, GoogleTtsBackend.shouldRetryWithNeutralPitch(ex))
         }
     }
 

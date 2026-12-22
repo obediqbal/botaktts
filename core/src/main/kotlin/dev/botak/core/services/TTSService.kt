@@ -1,21 +1,20 @@
 package dev.botak.core.services
 
 import org.slf4j.LoggerFactory
-import java.io.ByteArrayInputStream
-import javax.sound.sampled.AudioSystem
 import kotlin.math.min
 
 /**
- * Provides text-to-speech synthesis through the Google Cloud Text-to-Speech API.
+ * Coordinates speech synthesis over a pluggable [TtsBackend].
  *
- * Requests go to the API's REST endpoints through a small JSON-over-HTTPS client, authenticated
- * with an OAuth access token that [CredentialsService] refreshes whenever it nears expiry. Voice
- * selection, pitch, speed and sample rate are configurable; pitch and speed changes are validated,
- * applied to the audio config, and persisted to user settings.
+ * Owns user-facing state (selected language and voice, speaking rate, pitch, cached voice list)
+ * and persists changes through [ConfigService]. Network and local subprocess details stay inside
+ * the [TtsBackend] implementation.
  *
- * Voice listings are cached after the first fetch from the API to avoid repeated network calls.
+ * @param backend Speech synthesis backend strategy to delegate voice listing and synthesis to.
  */
-class TTSService {
+class TTSService(
+    private val backend: TtsBackend = createTtsBackend(ConfigService.userSettings.backend),
+) {
     companion object {
         private val LOGGER = LoggerFactory.getLogger(TTSService::class.java)
         private val USER_SETTINGS = ConfigService.userSettings
@@ -44,45 +43,6 @@ class TTSService {
                 "Speed must be between 0.25 and 4.0"
             }
         }
-
-        /**
-         * Builds an [AudioConfig] for LINEAR16 audio at the given sample rate.
-         *
-         * Google Cloud returns LINEAR16 audio content as a WAV stream, so callers that write to a
-         * raw PCM line must decode the response before playback.
-         *
-         * @param speed Speaking rate multiplier.
-         * @param pitch Pitch adjustment.
-         * @param sampleRateHertz Sample rate in hertz; defaults to [DEFAULT_SAMPLE_RATE].
-         * @return the constructed [AudioConfig].
-         */
-        internal fun buildAudioConfig(
-            speed: Double,
-            pitch: Double,
-            sampleRateHertz: Int = DEFAULT_SAMPLE_RATE,
-        ): AudioConfig =
-            AudioConfig(
-                pitch = pitch,
-                speakingRate = speed,
-                sampleRateHertz = sampleRateHertz,
-            )
-
-        /**
-         * Decodes a Google LINEAR16 response into raw PCM bytes.
-         *
-         * Google Cloud Text-to-Speech wraps LINEAR16 response audio in a WAV container. The Java
-         * Sound reader consumes that container and exposes only the PCM frame data, preventing the
-         * RIFF/WAVE header bytes from being sent to a [javax.sound.sampled.SourceDataLine].
-         *
-         * @param audioContent the WAV-wrapped LINEAR16 response bytes.
-         * @return the raw PCM payload bytes from the WAV data chunk.
-         * @throws javax.sound.sampled.UnsupportedAudioFileException if [audioContent] is not a
-         *   supported WAV stream.
-         */
-        internal fun decodeLinear16AudioContent(audioContent: ByteArray): ByteArray =
-            AudioSystem.getAudioInputStream(ByteArrayInputStream(audioContent)).use { audioInputStream ->
-                audioInputStream.readBytes()
-            }
 
         /**
          * Returns the subset of [voices] that support the given [languageCode].
@@ -120,44 +80,53 @@ class TTSService {
         ): Voice? = voices.firstOrNull { it.name == name }
 
         /**
-         * Determines whether a [TtsApiException] indicates the selected voice does not support pitch
-         * parameters, in which case synthesis should be retried with a neutral pitch.
+         * Picks the initial voice selection from [voices], preferring [preferred] when present and
+         * otherwise falling back to the first available voice.
          *
-         * The API reports this as `INVALID_ARGUMENT` with the message "This voice does not support
-         * pitch parameters at this time."; the message is matched on its stable middle part.
-         *
-         * @param e the exception raised by the synthesize call.
-         * @return `true` when the error is the specific unsupported-pitch `INVALID_ARGUMENT` failure.
+         * @return the resolved [VoiceSelection], or `null` when [voices] is empty.
          */
-        internal fun shouldRetryWithNeutralPitch(e: TtsApiException): Boolean =
-            e.status == "INVALID_ARGUMENT" &&
-                e.message?.contains("does not support pitch parameters") == true
+        internal fun resolveInitialVoice(
+            voices: List<Voice>,
+            preferred: VoiceSelection?,
+        ): VoiceSelection? {
+            if (voices.isEmpty()) return null
+            if (preferred != null) {
+                val matching = filterVoicesByLanguage(voices, preferred.languageCode)
+                if (findVoiceByName(matching, preferred.voiceName) != null) {
+                    return preferred
+                }
+            }
+            val fallbackVoice = voices.first()
+            val fallbackLang = fallbackVoice.languageCodes.firstOrNull() ?: return null
+            return VoiceSelection(languageCode = fallbackLang, voiceName = fallbackVoice.name)
+        }
     }
 
-    private val credentialsService = CredentialsService()
+    /** Identifier of the active [TtsBackend]. */
+    val backendId: TtsBackendId
+        get() = backend.id
 
-    private val client =
-        GoogleTtsClient(
-            accessTokenProvider = { credentialsService.obtainAccessToken().tokenValue },
-            baseUrl = ConfigService.getString("ttsApiUrl").trimEnd('/'),
-        )
+    /** Whether the active backend honors [pitch]. */
+    val supportsPitch: Boolean
+        get() = backend.supportsPitch
 
-    /** The BCP-47 language code of the currently selected voice. */
-    var languageCode: String = USER_SETTINGS.languageCode
+    /** The BCP-47 language code of the currently selected voice, or empty if none is available. */
+    @Volatile
+    var languageCode: String = ""
         private set
 
-    /** The name of the currently selected Google Cloud TTS voice. */
-    var voiceName: String = USER_SETTINGS.voiceName
+    /** The name of the currently selected voice, or empty if none is available. */
+    @Volatile
+    var voiceName: String = ""
         private set
 
     /**
-     * Voice pitch. Must be in the range `-20.0..20.0`. Assigning a new value updates the audio
-     * config, persists the setting, and logs the change.
+     * Voice pitch. Must be in the range `-20.0..20.0`. Assigning a new value persists the setting
+     * and logs the change.
      */
     var pitch: Double = USER_SETTINGS.pitch
         set(value) {
             validatePitch(value)
-            updateAudioConfig(newPitch = value)
             field = value
             USER_SETTINGS.pitch = value
             ConfigService.saveUserSettings()
@@ -166,43 +135,73 @@ class TTSService {
 
     /**
      * Speaking rate multiplier. Must be in the range `0.25..4.0` (`1.0` is normal speed).
-     * Assigning a new value updates the audio config, persists the setting, and logs the change.
+     * Assigning a new value persists the setting and logs the change.
      */
     var speed: Double = USER_SETTINGS.speed
         set(value) {
             validateSpeed(value)
-            updateAudioConfig(newSpeed = value)
             field = value
             USER_SETTINGS.speed = value
             ConfigService.saveUserSettings()
             LOGGER.info("Set speed to $speed")
         }
-    private lateinit var audioConfig: AudioConfig
 
-    /** The sample rate (in hertz) used for synthesized audio, e.g. `24000`. */
+    /** The preferred sample rate (in hertz) sent to backends that support requesting one. */
     var sampleRateHz: Int = DEFAULT_SAMPLE_RATE
         private set
 
+    private val voicesLock = Any()
+
+    @Volatile
     private var allVoicesCache: List<Voice>? = null
 
     /**
-     * Returns every voice supported by the API, fetching and caching the list on first access.
-     *
-     * @return the full list of available [Voice]s.
+     * Returns every voice supported by the backend, fetching and caching the list on first access.
      */
     private fun getAllVoices(): List<Voice> {
-        if (allVoicesCache == null) {
-            LOGGER.debug("Fetching all voices...")
-            allVoicesCache = client.listVoices()
-        } else {
-            LOGGER.debug("Using cached all voices")
+        allVoicesCache?.let { cached ->
+            LOGGER.debug("Using cached all voices for ${backend.id}")
+            return cached
         }
-        return allVoicesCache!!
+        return synchronized(voicesLock) {
+            allVoicesCache?.let { cached ->
+                LOGGER.debug("Using cached all voices for ${backend.id}")
+                return@synchronized cached
+            }
+            LOGGER.debug("Fetching all voices from ${backend.id}...")
+            backend.listVoices().also { allVoicesCache = it }
+        }
     }
 
     init {
-        selectVoice(languageCode, voiceName)
-        updateAudioConfig(speed, pitch)
+        val preferred =
+            USER_SETTINGS.backendVoices[backend.id.name]
+                ?: if (backend.id == TtsBackendId.GOOGLE) {
+                    VoiceSelection(USER_SETTINGS.languageCode, USER_SETTINGS.voiceName)
+                } else {
+                    null
+                }
+        reconcileSelection(getAllVoices(), preferred, onlyPersistIfChanged = true)
+    }
+
+    /**
+     * Clears the cached voice list and reloads it from the active backend, preserving the current
+     * voice if it still exists or falling back to the first available voice.
+     */
+    fun refreshVoices() {
+        val voices =
+            synchronized(voicesLock) {
+                allVoicesCache = null
+                LOGGER.debug("Fetching all voices from ${backend.id}...")
+                backend.listVoices().also { allVoicesCache = it }
+            }
+        val current =
+            if (languageCode.isNotBlank() && voiceName.isNotBlank()) {
+                VoiceSelection(languageCode, voiceName)
+            } else {
+                USER_SETTINGS.backendVoices[backend.id.name]
+            }
+        reconcileSelection(voices, current, onlyPersistIfChanged = true)
     }
 
     /**
@@ -216,7 +215,7 @@ class TTSService {
      * Selects the voice to use for synthesis.
      *
      * The voice must exist for the given [languageCode]; otherwise an [IllegalArgumentException]
-     * is thrown. The selection is persisted to user settings.
+     * is thrown. The selection is persisted to user settings under the active backend id.
      *
      * @param languageCode BCP-47 language code; defaults to the currently selected one.
      * @param voiceName Name of the voice; defaults to the currently selected one.
@@ -226,50 +225,36 @@ class TTSService {
         languageCode: String = this.languageCode,
         voiceName: String = this.voiceName,
     ) {
-        LOGGER.debug("Attempting to select voice for language=$languageCode, voiceName=$voiceName")
+        LOGGER.debug("Attempting to select voice for backend=${backend.id}, language=$languageCode, voiceName=$voiceName")
         val listVoices = fetchListVoices(languageCode)
         val voice = findVoiceByName(listVoices, voiceName)
         require(voice != null) { "Can't find $voiceName in $languageCode" }
 
-        this.languageCode = languageCode
-        this.voiceName = voiceName
-
-        // Save the updated settings
-        USER_SETTINGS.languageCode = languageCode
-        USER_SETTINGS.voiceName = voiceName
-        ConfigService.saveUserSettings()
-
-        LOGGER.info("Selected voice $voiceName")
+        applyAndPersistSelection(VoiceSelection(languageCode, voiceName))
+        LOGGER.info("Selected voice $voiceName (${backend.id})")
     }
 
     /**
-     * Synthesizes the given [text] into speech using the selected voice and audio config.
-     *
-     * Returns raw LINEAR16 PCM audio bytes. Google returns LINEAR16 responses as WAV streams, so
-     * this method decodes the response and strips the WAV container before returning data for
-     * playback. If the selected voice does not support the pitch parameter, synthesis is retried
-     * with a neutral pitch (`0.0`).
+     * Synthesizes the given [text] into raw LINEAR16 PCM audio paired with its sample rate.
      *
      * @param text The text to synthesize.
-     * @return the synthesized audio content as a byte array.
-     * @throws TtsApiException if the API call fails with a non-recoverable error.
-     * @throws java.io.IOException if the request fails at the network level.
-     *
-     * TODO: Add feedback that the voice doesn't support the Pitch parameter.
+     * @return synthesized PCM bytes and their actual sample rate in hertz.
+     * @throws TtsApiException if the backend fails to synthesize audio.
+     * @throws java.io.IOException if a network or local process I/O error occurs.
      */
-    fun synthesizeSpeech(text: String): ByteArray {
-        LOGGER.debug("Synthesizing speech... text=$text")
+    fun synthesize(text: String): SynthesizedAudio {
+        LOGGER.debug("Synthesizing speech via ${backend.id}... text=$text")
+        val request =
+            SynthesisRequest(
+                text = text,
+                languageCode = languageCode,
+                voiceName = voiceName,
+                speed = speed,
+                pitch = pitch,
+                sampleRateHz = sampleRateHz,
+            )
         return try {
-            decodeLinear16AudioContent(client.synthesize(text, languageCode, voiceName, audioConfig))
-        } catch (e: TtsApiException) {
-            if (shouldRetryWithNeutralPitch(e)) {
-                LOGGER.warn(e.message)
-                decodeLinear16AudioContent(
-                    client.synthesize(text, languageCode, voiceName, createAudioConfig(speed, 0.0)),
-                )
-            } else {
-                throw e
-            }
+            backend.synthesize(request)
         } finally {
             LOGGER.info("Synthesized speech for text=${text.take(min(15, text.length))}")
         }
@@ -278,45 +263,55 @@ class TTSService {
     /**
      * Returns the names of the voices available for the given [languageCode].
      *
-     * @param languageCode BCP-47 language code; defaults to the user's selected language.
+     * @param languageCode BCP-47 language code; defaults to the currently selected language.
      * @return a list of voice names.
      */
-    fun fetchListVoiceNames(languageCode: String = USER_SETTINGS.languageCode): List<String> = fetchListVoices(languageCode).map { it.name }
-
-    /**
-     * Rebuilds the [audioConfig] with the supplied [newSpeed] and [newPitch].
-     *
-     * @param newSpeed Speaking rate to apply; defaults to the current [speed].
-     * @param newPitch Pitch to apply; defaults to the current [pitch].
-     */
-    private fun updateAudioConfig(
-        newSpeed: Double = speed,
-        newPitch: Double = pitch,
-    ) {
-        audioConfig = createAudioConfig(newSpeed, newPitch)
-        LOGGER.debug("Updated audio config, speed=$newSpeed, pitch=$newPitch")
-    }
-
-    /**
-     * Builds an [AudioConfig] for LINEAR16 audio at the default sample rate.
-     *
-     * @param speed Speaking rate multiplier.
-     * @param pitch Pitch adjustment.
-     * @return the constructed [AudioConfig].
-     */
-    private fun createAudioConfig(
-        speed: Double,
-        pitch: Double,
-    ): AudioConfig = buildAudioConfig(speed, pitch, DEFAULT_SAMPLE_RATE)
+    fun fetchListVoiceNames(languageCode: String = this.languageCode): List<String> = fetchListVoices(languageCode).map { it.name }
 
     /**
      * Returns the voices that support the given [languageCode], filtered from the cached voice list.
      *
-     * @param languageCode BCP-47 language code; defaults to the user's selected language.
+     * @param languageCode BCP-47 language code; defaults to the currently selected language.
      * @return the list of matching [Voice]s.
      */
-    fun fetchListVoices(languageCode: String = USER_SETTINGS.languageCode): List<Voice> =
-        filterVoicesByLanguage(getAllVoices(), languageCode)
+    fun fetchListVoices(languageCode: String = this.languageCode): List<Voice> = filterVoicesByLanguage(getAllVoices(), languageCode)
+
+    /** Resolves and applies an initial or refreshed selection without failing on empty lists. */
+    private fun reconcileSelection(
+        voices: List<Voice>,
+        preferred: VoiceSelection?,
+        onlyPersistIfChanged: Boolean = false,
+    ) {
+        val resolved = resolveInitialVoice(voices, preferred)
+        if (resolved == null) {
+            languageCode = ""
+            voiceName = ""
+            return
+        }
+        applyAndPersistSelection(resolved, onlyPersistIfChanged = onlyPersistIfChanged)
+    }
+
+    /** Stores [selection] in memory and persists it under the active backend id. */
+    private fun applyAndPersistSelection(
+        selection: VoiceSelection,
+        onlyPersistIfChanged: Boolean = false,
+    ) {
+        languageCode = selection.languageCode
+        voiceName = selection.voiceName
+        val previous = USER_SETTINGS.backendVoices[backend.id.name]
+        val googleUnchanged =
+            backend.id != TtsBackendId.GOOGLE ||
+                (USER_SETTINGS.languageCode == selection.languageCode && USER_SETTINGS.voiceName == selection.voiceName)
+        val changed = previous != selection || !googleUnchanged
+        if (!onlyPersistIfChanged || changed) {
+            USER_SETTINGS.backendVoices[backend.id.name] = selection
+            if (backend.id == TtsBackendId.GOOGLE) {
+                USER_SETTINGS.languageCode = selection.languageCode
+                USER_SETTINGS.voiceName = selection.voiceName
+            }
+            ConfigService.saveUserSettings()
+        }
+    }
 }
 
 fun main() {

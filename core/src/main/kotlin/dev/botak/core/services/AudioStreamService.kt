@@ -71,23 +71,24 @@ class AudioStreamService {
     /**
      * Streams the given [audioData] to the system default audio output (speakers).
      *
+     * When the system output does not advertise direct support for [sampleRate] and [channels],
+     * falls back to a supported 16-bit signed little-endian PCM format (resampling and/or upmixing
+     * mono to stereo as needed).
+     *
      * @param audioData Raw 16-bit signed little-endian PCM audio bytes.
      * @param sampleRate Sample rate of the audio in hertz.
      * @param channels Number of audio channels; defaults to mono (`1`).
+     * @throws IllegalStateException if no audio output device supports PCM playback.
      */
     suspend fun streamToSpeakers(
         audioData: ByteArray,
         sampleRate: Float,
         channels: Int = 1,
     ) = withContext(Dispatchers.IO) {
-        val format = createAudioFormat(sampleRate, channels)
-
-        // Get default system audio output line
-        val lineInfo = DataLine.Info(SourceDataLine::class.java, format)
-        val line = AudioSystem.getLine(lineInfo) as SourceDataLine
-        line.open(format)
-
-        streamAudio(line, audioData, "to speakers")
+        val requestedFormat = createAudioFormat(sampleRate, channels)
+        val (line, targetFormat) = openLineWithFallback(requestedFormat, mixer = null)
+        val preparedAudio = convertPcmIfNeeded(audioData, requestedFormat, targetFormat)
+        streamAudio(line, preparedAudio, "to speakers")
     }
 
     /**
@@ -156,18 +157,135 @@ class AudioStreamService {
         virtualAudioName: String = "CABLE Input (VB-Audio Virtual Cable)",
         channels: Int = 1,
     ) = withContext(Dispatchers.IO) {
-        val format = createAudioFormat(sampleRate, channels)
+        val requestedFormat = createAudioFormat(sampleRate, channels)
 
         val mixerInfo =
             AudioSystem.getMixerInfo().firstOrNull { it.name.contains(virtualAudioName) }
                 ?: throw IllegalStateException("Virtual Audio not found")
 
         val mixer = AudioSystem.getMixer(mixerInfo)
-        val lineInfo = DataLine.Info(SourceDataLine::class.java, format)
-        val line = mixer.getLine(lineInfo) as SourceDataLine
-        line.open(format)
+        val (line, targetFormat) = openLineWithFallback(requestedFormat, mixer = mixer)
+        val preparedAudio = convertPcmIfNeeded(audioData, requestedFormat, targetFormat)
 
-        streamAudio(line, audioData, "to $virtualAudioName")
+        streamAudio(line, preparedAudio, "to $virtualAudioName")
+    }
+
+    /**
+     * Opens a [SourceDataLine] on [mixer] (or the system default when `null`), trying
+     * [requestedFormat] first and then falling back to common PCM rates and mono/stereo layouts.
+     *
+     * @throws IllegalStateException if no compatible output line is available.
+     */
+    private fun openLineWithFallback(
+        requestedFormat: AudioFormat,
+        mixer: javax.sound.sampled.Mixer?,
+    ): Pair<SourceDataLine, AudioFormat> {
+        val candidates =
+            candidateFormats(
+                requestedRate = requestedFormat.sampleRate,
+                requestedChannels = requestedFormat.channels,
+            )
+        for (format in candidates) {
+            val info = DataLine.Info(SourceDataLine::class.java, format)
+            val supported = mixer?.isLineSupported(info) ?: AudioSystem.isLineSupported(info)
+            if (supported) {
+                val line = (mixer?.getLine(info) ?: AudioSystem.getLine(info)) as SourceDataLine
+                line.open(format)
+                if (format.sampleRate != requestedFormat.sampleRate || format.channels != requestedFormat.channels) {
+                    LOGGER.debug(
+                        "Resampling PCM from ${requestedFormat.sampleRate}Hz/${requestedFormat.channels}ch " +
+                            "to ${format.sampleRate}Hz/${format.channels}ch",
+                    )
+                }
+                return line to format
+            }
+        }
+        val mixerCount = AudioSystem.getMixerInfo().size
+        throw IllegalStateException(
+            if (mixer == null && mixerCount == 0) {
+                "No audio output device found. Configure an audio output (ALSA/PulseAudio on Linux/WSL) and try again."
+            } else {
+                "No audio output line supports PCM playback (requested ${requestedFormat.sampleRate}Hz, " +
+                    "${requestedFormat.channels}ch)."
+            },
+        )
+    }
+
+    /**
+     * Returns candidate 16-bit signed LE PCM formats in preference order starting with the exact
+     * requested format, then common hardware rates with the same channel count, then stereo.
+     */
+    internal fun candidateFormats(
+        requestedRate: Float,
+        requestedChannels: Int,
+    ): List<AudioFormat> {
+        val fallbackRates =
+            if (requestedRate == 22050f || requestedRate == 11025f) {
+                listOf(44100f, 48000f, 24000f, 16000f)
+            } else {
+                listOf(24000f, 48000f, 44100f, 16000f)
+            }
+        val rates = (listOf(requestedRate) + fallbackRates).distinct()
+        val channelOptions =
+            if (requestedChannels == 1) listOf(1, 2) else listOf(requestedChannels)
+        return channelOptions.flatMap { ch ->
+            rates.map { rate -> createAudioFormat(rate, ch) }
+        }
+    }
+
+    /**
+     * Converts raw 16-bit signed LE PCM bytes from [source] format to [target] format using linear
+     * interpolation for sample-rate conversion and channel duplication for mono-to-stereo upmix.
+     *
+     * Returns [audioData] unchanged when sample rate and channel count already match.
+     */
+    internal fun convertPcmIfNeeded(
+        audioData: ByteArray,
+        source: AudioFormat,
+        target: AudioFormat,
+    ): ByteArray {
+        if (source.sampleRate == target.sampleRate && source.channels == target.channels) {
+            return audioData
+        }
+        val srcChannels = source.channels
+        val dstChannels = target.channels
+        val srcFrameSize = srcChannels * 2
+        val srcFrames = audioData.size / srcFrameSize
+        if (srcFrames == 0) return ByteArray(0)
+
+        val ratio = source.sampleRate.toDouble() / target.sampleRate.toDouble()
+        val dstFrames = ((srcFrames - 1) / ratio).toInt() + 1
+        val output = ByteArray(dstFrames * dstChannels * 2)
+
+        fun readSample(
+            frame: Int,
+            channel: Int,
+        ): Int {
+            val offset = frame * srcFrameSize + channel * 2
+            val low = audioData[offset].toInt() and 0xFF
+            val high = audioData[offset + 1].toInt()
+            return (high shl 8) or low
+        }
+
+        var outIndex = 0
+        for (i in 0 until dstFrames) {
+            val srcPos = i * ratio
+            val f0 = srcPos.toInt().coerceIn(0, srcFrames - 1)
+            val f1 = min(f0 + 1, srcFrames - 1)
+            val frac = srcPos - f0
+            for (ch in 0 until dstChannels) {
+                val srcCh = min(ch, srcChannels - 1)
+                val s0 = readSample(f0, srcCh)
+                val s1 = readSample(f1, srcCh)
+                val sample =
+                    (s0 + (s1 - s0) * frac)
+                        .toInt()
+                        .coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt())
+                output[outIndex++] = (sample and 0xFF).toByte()
+                output[outIndex++] = ((sample shr 8) and 0xFF).toByte()
+            }
+        }
+        return output
     }
 
     /**

@@ -12,14 +12,14 @@ import java.io.File
  */
 fun main() {
     val ttsService = TTSService()
-    val response = ttsService.synthesizeSpeech("Oneeddd coba liat ini. Ada tulisan don't fall down")
+    val response = ttsService.synthesize("Oneeddd coba liat ini. Ada tulisan don't fall down")
 
     // 6. Save audio to file
     val output = File("output.wav")
-    output.writeBytes(response)
+    output.writeBytes(response.pcmBytes)
     println("✅ Audio content written to file: ${output.absolutePath}")
 
     val audioStreamService = AudioStreamService()
-    println(ttsService.sampleRateHz.toFloat())
+    println(response.sampleRateHz.toFloat())
 //    audioStreamService.streamToVirtualAudio(response, ttsService.sampleRateHz.toFloat())
 }

@@ -324,6 +324,53 @@ class AudioStreamServiceTest {
             unmockkStatic(AudioSystem::class)
         }
 
+    // ---------- format fallback and resampling ----------
+
+    @Test
+    fun `candidateFormats starts with requested format and falls back to common rates and stereo`() {
+        val candidates = service.candidateFormats(22050f, 1)
+        assertEquals(22050f, candidates.first().sampleRate)
+        assertEquals(1, candidates.first().channels)
+        assertEquals(listOf(22050f, 44100f, 48000f, 24000f, 16000f), candidates.filter { it.channels == 1 }.map { it.sampleRate })
+        assertEquals(listOf(22050f, 44100f, 48000f, 24000f, 16000f), candidates.filter { it.channels == 2 }.map { it.sampleRate })
+    }
+
+    @Test
+    fun `convertPcmIfNeeded returns identical bytes when format already matches`() {
+        val input = encodeSamples(listOf(0, 1000, -1000))
+        val format = service.createAudioFormat(22050f, 1)
+        assertEquals(input.toList(), service.convertPcmIfNeeded(input, format, format).toList())
+    }
+
+    @Test
+    fun `convertPcmIfNeeded upsamples mono 22050Hz to stereo 44100Hz`() {
+        val input = encodeSamples(listOf(0, 1000, 2000))
+        val src = service.createAudioFormat(22050f, 1)
+        val dst = service.createAudioFormat(44100f, 2)
+        val converted = decodeSamples(service.convertPcmIfNeeded(input, src, dst))
+        // Expected frames: i=0 -> 0, i=1 -> 500, i=2 -> 1000, i=3 -> 1500, i=4 -> 2000; duplicated L/R.
+        assertEquals(listOf<Short>(0, 0, 500, 500, 1000, 1000, 1500, 1500, 2000, 2000), converted)
+    }
+
+    @Test
+    fun `streamToSpeakers reports clear error when no audio output devices exist`() =
+        runTest {
+            mockkStatic(AudioSystem::class)
+            every { AudioSystem.getMixerInfo() } returns emptyArray()
+            every { AudioSystem.isLineSupported(any()) } returns false
+
+            val exception =
+                assertFailsWith<IllegalStateException> {
+                    service.streamToSpeakers(ByteArray(0), 22050f)
+                }
+            assertEquals(
+                "No audio output device found. Configure an audio output (ALSA/PulseAudio on Linux/WSL) and try again.",
+                exception.message,
+            )
+
+            unmockkStatic(AudioSystem::class)
+        }
+
     // ---------- streamAudio resource cleanup (intentionally not covered) ----------
     //
     // `streamAudio`'s line lifecycle (open/start/write/drain/stop/close) is entangled with a

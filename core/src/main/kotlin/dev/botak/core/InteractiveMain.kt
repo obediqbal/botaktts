@@ -60,9 +60,9 @@ fun main() =
                     // point (between the API call returning and streaming starting).
                     job =
                         launch(Dispatchers.IO) {
-                            val speech = ttsService.synthesizeSpeech(input)
+                            val audio = ttsService.synthesize(input)
                             println("synthesized speech")
-                            audioStreamService.streamToVirtualAudio(speech, ttsService.sampleRateHz.toFloat())
+                            audioStreamService.streamToVirtualAudio(audio.pcmBytes, audio.sampleRateHz.toFloat())
                         }
                 }
                 Command.SETSPEED.name -> ttsService.speed = input.toDouble()
