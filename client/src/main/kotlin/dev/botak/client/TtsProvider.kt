@@ -16,7 +16,8 @@ import kotlinx.coroutines.withContext
  * (for Piper). The windows therefore ask for the service through [get] from a coroutine instead of
  * constructing it while building the UI. A failed attempt is not cached: the next call tries
  * again. Calling [switchBackend] persists the new choice, discards the cached service, and creates
- * one for the requested [TtsBackendId].
+ * one for the requested [TtsBackendId]. Calling [invalidate] discards the cached service without
+ * changing the active backend.
  *
  * @param factory Builds the service for a given [TtsBackendId]; overridable so tests can supply a
  *   fake or failing factory.
@@ -32,6 +33,8 @@ class TtsProvider(
     private val factory: (TtsBackendId) -> TTSService = { id -> TTSService(createTtsBackend(id)) },
 ) {
     private val mutex = Mutex()
+    private val cacheLock = Any()
+    private var generation = 0L
 
     @Volatile
     private var service: TTSService? = null
@@ -45,8 +48,8 @@ class TtsProvider(
      */
     suspend fun get(): TTSService =
         service ?: mutex.withLock {
-            val targetId = readActiveBackend()
-            service ?: withContext(Dispatchers.IO) { factory(targetId) }.also { service = it }
+            val startGen = synchronized(cacheLock) { generation }
+            service ?: createAndCache(readActiveBackend(), startGen)
         }
 
     /**
@@ -60,7 +63,38 @@ class TtsProvider(
     suspend fun switchBackend(backendId: TtsBackendId): TTSService =
         mutex.withLock {
             persistActiveBackend(backendId)
-            service = null
-            withContext(Dispatchers.IO) { factory(backendId) }.also { service = it }
+            val startGen =
+                synchronized(cacheLock) {
+                    service = null
+                    ++generation
+                }
+            createAndCache(backendId, startGen)
         }
+
+    /**
+     * Discards any cached service so the next [get] creates a fresh instance.
+     *
+     * Also advances the generation counter so an in-flight creation started before invalidation
+     * cannot repopulate the cache with a stale service.
+     */
+    fun invalidate() {
+        synchronized(cacheLock) {
+            generation++
+            service = null
+        }
+    }
+
+    /** Runs [factory] on [Dispatchers.IO] and caches the result if [generation] still matches [startGen]. */
+    private suspend fun createAndCache(
+        backendId: TtsBackendId,
+        startGen: Long,
+    ): TTSService {
+        val created = withContext(Dispatchers.IO) { factory(backendId) }
+        synchronized(cacheLock) {
+            if (generation == startGen) {
+                service = created
+            }
+        }
+        return created
+    }
 }

@@ -3,9 +3,12 @@ package dev.botak.client
 import dev.botak.core.services.TTSService
 import dev.botak.core.services.TtsBackendId
 import io.mockk.mockk
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.runBlocking
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -98,5 +101,57 @@ class TtsProviderTest {
             assertSame(piperService, provider.get())
             assertEquals(listOf(TtsBackendId.GOOGLE, TtsBackendId.PIPER), requested)
             assertEquals(TtsBackendId.PIPER, storedBackend)
+        }
+
+    @Test
+    fun `invalidate clears cached service so next get recreates it`() =
+        runBlocking {
+            val first = mockk<TTSService>()
+            val second = mockk<TTSService>()
+            val calls = AtomicInteger()
+            val provider =
+                TtsProvider(
+                    readActiveBackend = { TtsBackendId.GOOGLE },
+                    persistActiveBackend = {},
+                ) {
+                    if (calls.incrementAndGet() == 1) first else second
+                }
+
+            assertSame(first, provider.get())
+            provider.invalidate()
+            assertSame(second, provider.get())
+            assertEquals(2, calls.get())
+        }
+
+    @Test
+    fun `invalidate during in-flight get prevents caching stale service`() =
+        runBlocking {
+            val stale = mockk<TTSService>()
+            val fresh = mockk<TTSService>()
+            val started = CountDownLatch(1)
+            val release = CountDownLatch(1)
+            val calls = AtomicInteger()
+            val provider =
+                TtsProvider(
+                    readActiveBackend = { TtsBackendId.GOOGLE },
+                    persistActiveBackend = {},
+                ) {
+                    if (calls.incrementAndGet() == 1) {
+                        started.countDown()
+                        assertEquals(true, release.await(5, TimeUnit.SECONDS))
+                        stale
+                    } else {
+                        fresh
+                    }
+                }
+
+            val inFlight = async(Dispatchers.Default) { provider.get() }
+            assertEquals(true, started.await(5, TimeUnit.SECONDS))
+            provider.invalidate()
+            release.countDown()
+
+            assertSame(stale, inFlight.await())
+            assertSame(fresh, provider.get())
+            assertEquals(2, calls.get())
         }
 }

@@ -18,16 +18,19 @@ class GoogleTtsClientTest {
     private val mapper = ObjectMapper()
 
     /**
-     * Boots a fresh [MockWebServer], runs [block] with a [GoogleTtsClient] pointed at it (using the
-     * fixed bearer token `test-token`), and always shuts the server down afterwards.
+     * Boots a fresh [MockWebServer], runs [block] with a [GoogleTtsClient] pointed at it (using
+     * [apiKey]), and always shuts the server down afterwards.
      */
-    private fun withClient(block: (MockWebServer, GoogleTtsClient) -> Unit) {
+    private fun withClient(
+        apiKey: String = "test-key",
+        block: (MockWebServer, GoogleTtsClient) -> Unit,
+    ) {
         val server = MockWebServer()
         server.start()
         try {
             val client =
                 GoogleTtsClient(
-                    accessTokenProvider = { "test-token" },
+                    apiKeyProvider = { apiKey },
                     httpClient = OkHttpClient(),
                     baseUrl = server.url("/").toString().trimEnd('/'),
                 )
@@ -38,7 +41,7 @@ class GoogleTtsClientTest {
     }
 
     @Test
-    fun `listVoices sends an authorized GET and parses names and language codes`() {
+    fun `listVoices sends an API key header and parses names and language codes`() {
         withClient { server, client ->
             server.enqueue(
                 MockResponse().setBody(
@@ -65,7 +68,8 @@ class GoogleTtsClientTest {
             val recorded = server.takeRequest()
             assertEquals("GET", recorded.method)
             assertEquals("/v1/voices", recorded.path)
-            assertEquals("Bearer test-token", recorded.getHeader("Authorization"))
+            assertEquals("test-key", recorded.getHeader(GoogleTtsClient.API_KEY_HEADER))
+            assertNull(recorded.getHeader("Authorization"))
         }
     }
 
@@ -99,7 +103,8 @@ class GoogleTtsClientTest {
             val recorded = server.takeRequest()
             assertEquals("POST", recorded.method)
             assertEquals("/v1/text:synthesize", recorded.path)
-            assertEquals("Bearer test-token", recorded.getHeader("Authorization"))
+            assertEquals("test-key", recorded.getHeader(GoogleTtsClient.API_KEY_HEADER))
+            assertNull(recorded.getHeader("Authorization"))
             assertEquals("application/json; charset=utf-8", recorded.getHeader("Content-Type"))
 
             val body = mapper.readTree(recorded.body.readUtf8())
@@ -165,6 +170,22 @@ class GoogleTtsClientTest {
                     client.synthesize("hi", "en-US", "voice", AudioConfig(1.0, 1.0, 24000))
                 }
             assertEquals("Synthesis response is missing audioContent", ex.message)
+        }
+    }
+
+    @Test
+    fun `requests fail fast without network call when api key is blank`() {
+        withClient(apiKey = "   ") { server, client ->
+            val voicesEx = assertFailsWith<TtsApiException> { client.listVoices() }
+            assertEquals(GoogleTtsClient.MISSING_API_KEY_STATUS, voicesEx.status)
+            assertEquals(0, voicesEx.httpCode)
+
+            val synthEx =
+                assertFailsWith<TtsApiException> {
+                    client.synthesize("hi", "en-US", "voice", AudioConfig(1.0, 1.0, 24000))
+                }
+            assertEquals(GoogleTtsClient.MISSING_API_KEY_STATUS, synthEx.status)
+            assertEquals(0, server.requestCount)
         }
     }
 }

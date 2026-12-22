@@ -5,9 +5,9 @@ import org.slf4j.LoggerFactory
 /**
  * [TtsBackend] implementation backed by the Google Cloud Text-to-Speech REST API.
  *
- * Uses [CredentialsService] to obtain short-lived OAuth access tokens and [GoogleTtsClient] for
- * HTTP requests. Voices that reject pitch parameters (such as Chirp3-HD voices) are retried once
- * with a neutral pitch (`0.0`).
+ * Uses [GoogleTtsClient] authenticated with the user-supplied API key from [ConfigService].
+ * Voices that reject pitch parameters (such as Chirp3-HD voices) are retried once with a neutral
+ * pitch (`0.0`).
  *
  * @param client Google Cloud REST client; overridable in tests.
  */
@@ -47,14 +47,12 @@ internal class GoogleTtsBackend(
     companion object {
         private val LOGGER = LoggerFactory.getLogger(GoogleTtsBackend::class.java)
 
-        /** Builds the default [GoogleTtsClient] wired to [CredentialsService] and `application.conf`. */
-        private fun defaultClient(): GoogleTtsClient {
-            val credentialsService = CredentialsService()
-            return GoogleTtsClient(
-                accessTokenProvider = { credentialsService.obtainAccessToken().tokenValue },
+        /** Builds the default [GoogleTtsClient] wired to [ConfigService] and `application.conf`. */
+        private fun defaultClient(): GoogleTtsClient =
+            GoogleTtsClient(
+                apiKeyProvider = { ConfigService.userSettings.googleApiKey },
                 baseUrl = ConfigService.getString("ttsApiUrl").trimEnd('/'),
             )
-        }
 
         /**
          * Builds an [AudioConfig] for LINEAR16 audio at the given sample rate.

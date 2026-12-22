@@ -5,7 +5,11 @@ import com.fasterxml.jackson.databind.ObjectMapper
 import com.typesafe.config.ConfigFactory
 import org.slf4j.LoggerFactory
 import java.io.File
+import java.nio.file.Files
 import java.nio.file.Paths
+import java.nio.file.attribute.PosixFileAttributeView
+import java.nio.file.attribute.PosixFilePermission
+import java.nio.file.attribute.PosixFilePermissions
 
 /**
  * Central configuration provider for the BotakTTS application.
@@ -24,6 +28,7 @@ import java.nio.file.Paths
 object ConfigService {
     private val LOGGER by lazy { LoggerFactory.getLogger(ConfigService::class.java) }
     private val objectMapper = ObjectMapper()
+    private val OWNER_READ_WRITE = setOf(PosixFilePermission.OWNER_READ, PosixFilePermission.OWNER_WRITE)
 
     // App data directory management
     private val appDataDir: String by lazy {
@@ -79,6 +84,8 @@ object ConfigService {
      * @property backend Selected speech synthesis backend. Defaults to [TtsBackendId.GOOGLE].
      * @property backendVoices Last selected language and voice keyed by [TtsBackendId.name] so
      *   switching backends restores each backend's previous voice choice.
+     * @property googleApiKey User-supplied Google Cloud API key sent via `X-Goog-Api-Key`. Stored
+     *   locally in `settings.json`; defaults to empty.
      */
     data class UserSettings(
         var languageCode: String,
@@ -89,7 +96,16 @@ object ConfigService {
         var subtitlesEnabled: Boolean = false,
         var backend: TtsBackendId = TtsBackendId.GOOGLE,
         var backendVoices: MutableMap<String, VoiceSelection> = mutableMapOf(),
-    )
+        var googleApiKey: String = "",
+    ) {
+        /** Returns a string representation with [googleApiKey] redacted when set. */
+        override fun toString(): String {
+            val maskedKey = if (googleApiKey.isEmpty()) "" else "<redacted>"
+            return "UserSettings(languageCode=$languageCode, voiceName=$voiceName, pitch=$pitch, " +
+                "speed=$speed, volume=$volume, subtitlesEnabled=$subtitlesEnabled, " +
+                "backend=$backend, backendVoices=$backendVoices, googleApiKey=$maskedKey)"
+        }
+    }
 
     /**
      * Loads the user settings from the settings file, falling back to the defaults defined in
@@ -136,7 +152,8 @@ object ConfigService {
      * versions that showed subtitles in a window, and then to `false`. `backend` is optional and
      * defaults to [TtsBackendId.GOOGLE] when absent or unrecognized. `backendVoices` is optional
      * and must be a JSON object when present; entries missing textual `languageCode` or `voiceName`
-     * fields are skipped. Unknown fields (including the legacy subtitle window bounds) are ignored.
+     * fields are skipped. `googleApiKey` is optional and defaults to `""` when absent. Unknown
+     * fields (including the legacy subtitle window bounds) are ignored.
      *
      * @param root The root node of the settings JSON.
      * @return the settings described by [root].
@@ -189,20 +206,51 @@ object ConfigService {
                     ?: false,
             backend = backend,
             backendVoices = backendVoices,
+            googleApiKey = optional("googleApiKey")?.string("googleApiKey") ?: "",
         )
     }
 
     /**
-     * Persists the current [userSettings] to the settings file as pretty-printed JSON.
+     * Persists the current [userSettings] to the settings file as pretty-printed JSON and restricts
+     * file permissions to the current owner where supported (since it may contain an API key).
      * Failures are logged but not rethrown.
      */
     fun saveUserSettings() {
         try {
+            createRestrictedFileIfMissing(settingsFile)
             objectMapper.writerWithDefaultPrettyPrinter().writeValue(settingsFile, userSettings)
+            restrictToOwner(settingsFile)
             LOGGER.info("Saved user settings to ${settingsFile.absolutePath}")
         } catch (e: Exception) {
             LOGGER.error("Failed to save user settings: ${e.message}")
         }
+    }
+
+    /** Creates [file] with owner-only POSIX permissions when it does not yet exist and POSIX is supported. */
+    private fun createRestrictedFileIfMissing(file: File) {
+        val path = file.toPath()
+        if (Files.exists(path)) return
+        val parent = path.parent
+        if (parent != null && Files.getFileAttributeView(parent, PosixFileAttributeView::class.java) != null) {
+            Files.createFile(path, PosixFilePermissions.asFileAttribute(OWNER_READ_WRITE))
+        }
+    }
+
+    /** Tightens [file] permissions so only the owning user can read or write it. */
+    private fun restrictToOwner(file: File) {
+        val path = file.toPath()
+        if (Files.getFileAttributeView(path, PosixFileAttributeView::class.java) != null) {
+            try {
+                Files.setPosixFilePermissions(path, OWNER_READ_WRITE)
+            } catch (e: Exception) {
+                LOGGER.warn("Could not restrict permissions on ${file.absolutePath}: ${e.message}")
+            }
+            return
+        }
+        file.setReadable(false, false)
+        file.setReadable(true, true)
+        file.setWritable(false, false)
+        file.setWritable(true, true)
     }
 
     /** Returns the string value at [key] from the reference configuration. */

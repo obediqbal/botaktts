@@ -11,7 +11,7 @@ import javax.sound.sampled.AudioSystem
 enum class TtsBackendId(
     val displayName: String,
 ) {
-    /** Google Cloud Text-to-Speech REST API. Requires the configured token issuer. */
+    /** Google Cloud Text-to-Speech REST API. Requires a user-supplied API key. */
     GOOGLE("Google Cloud"),
 
     /** Local offline Piper neural TTS executable downloaded on demand by the user. */

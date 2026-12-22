@@ -4,6 +4,8 @@ import com.fasterxml.jackson.databind.ObjectMapper
 import java.io.File
 import java.nio.file.Files
 import java.nio.file.Path
+import java.nio.file.attribute.PosixFileAttributeView
+import java.nio.file.attribute.PosixFilePermission
 import kotlin.test.AfterTest
 import kotlin.test.BeforeTest
 import kotlin.test.Test
@@ -183,12 +185,12 @@ class ConfigServiceTest {
     // Typed accessors over application.conf
     // ------------------------------------------------------------------
 
-    /** The token issuer URL should match the value declared in `application.conf`. */
+    /** The TTS API URL should match the value declared in `application.conf`. */
     @Test
-    fun `getString returns token issuer url`() {
+    fun `getString returns tts api url`() {
         assertEquals(
-            "https://us-central1-tts-botak.cloudfunctions.net/token-issuer-function",
-            ConfigService.getString("tokenIssuerUrl"),
+            "https://texttospeech.googleapis.com",
+            ConfigService.getString("ttsApiUrl"),
         )
     }
 
@@ -264,9 +266,11 @@ class ConfigServiceTest {
         // reset optional fields so round-trip equality holds regardless of prior singleton state
         val originalBackend = ConfigService.userSettings.backend
         val originalVoices = ConfigService.userSettings.backendVoices.toMutableMap()
+        val originalGoogleApiKey = ConfigService.userSettings.googleApiKey
         ConfigService.userSettings.subtitlesEnabled = false
         ConfigService.userSettings.backend = TtsBackendId.GOOGLE
         ConfigService.userSettings.backendVoices.clear()
+        ConfigService.userSettings.googleApiKey = ""
 
         try {
             ConfigService.saveUserSettings()
@@ -292,6 +296,7 @@ class ConfigServiceTest {
             ConfigService.userSettings.backend = originalBackend
             ConfigService.userSettings.backendVoices.clear()
             ConfigService.userSettings.backendVoices.putAll(originalVoices)
+            ConfigService.userSettings.googleApiKey = originalGoogleApiKey
         }
     }
 
@@ -440,6 +445,51 @@ class ConfigServiceTest {
         val loaded = ConfigService.loadUserSettings()
         assertEquals(TtsBackendId.GOOGLE, loaded.backend)
         assertTrue(loaded.backendVoices.isEmpty())
+        assertEquals("", loaded.googleApiKey)
+    }
+
+    /** Google Cloud API key round-trips through save and load. */
+    @Test
+    fun `googleApiKey round-trips through save and load`() {
+        val originalKey = ConfigService.userSettings.googleApiKey
+        try {
+            ConfigService.userSettings.googleApiKey = "test-api-key"
+            ConfigService.saveUserSettings()
+
+            assertEquals("test-api-key", ConfigService.loadUserSettings().googleApiKey)
+        } finally {
+            ConfigService.userSettings.googleApiKey = originalKey
+        }
+    }
+
+    /** Saved settings file is restricted to owner read/write on POSIX filesystems. */
+    @Test
+    fun `saveUserSettings restricts file permissions to owner on posix`() {
+        if (Files.getFileAttributeView(tempDir, PosixFileAttributeView::class.java) == null) return
+
+        ConfigService.saveUserSettings()
+
+        val permissions = Files.getPosixFilePermissions(ConfigService.settingsFile.toPath())
+        assertEquals(
+            setOf(PosixFilePermission.OWNER_READ, PosixFilePermission.OWNER_WRITE),
+            permissions,
+        )
+    }
+
+    /** String formatting redacts a non-empty Google Cloud API key. */
+    @Test
+    fun `UserSettings toString redacts googleApiKey`() {
+        val withKey =
+            ConfigService.UserSettings(
+                languageCode = "en-US",
+                voiceName = "en-US-Wavenet-D",
+                pitch = 0.0,
+                speed = 1.0,
+                volume = 1.0f,
+                googleApiKey = "secret-key-value",
+            )
+        assertFalse(withKey.toString().contains("secret-key-value"))
+        assertTrue(withKey.toString().contains("<redacted>"))
     }
 
     /** Backend id and per-backend voice selections round-trip through save and load. */

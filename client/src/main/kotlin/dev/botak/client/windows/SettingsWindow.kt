@@ -39,12 +39,14 @@ import javax.swing.JFrame
 import javax.swing.JLabel
 import javax.swing.JList
 import javax.swing.JPanel
+import javax.swing.JPasswordField
 import javax.swing.JProgressBar
 import javax.swing.JScrollPane
 import javax.swing.JSeparator
 import javax.swing.JSlider
 import javax.swing.JTextArea
 import javax.swing.JTextField
+import javax.swing.JToggleButton
 import javax.swing.WindowConstants
 import kotlin.math.roundToInt
 
@@ -129,6 +131,14 @@ class SettingsWindow(
     private val volumeLabel = JLabel()
     private val volumeSlider = JSlider(0, (2.0f / VOLUME_STEP).roundToInt())
 
+    // Google Cloud BYOK API key controls (visible only when Google Cloud backend is selected).
+    private val googlePanel = JPanel(GridBagLayout())
+    private val googleApiKeyField = JPasswordField()
+    private val googleApiKeyEchoChar = googleApiKeyField.echoChar
+    private val googleShowKeyToggle = JToggleButton("Show")
+    private val googleApplyKeyButton = JButton("Apply")
+    private val googleHintLabel = JLabel(" ")
+
     // Piper on-demand download controls (visible only when Piper backend is selected).
     private val piperPanel = JPanel(GridBagLayout())
     private val piperRuntimeLabel = JLabel()
@@ -174,13 +184,13 @@ class SettingsWindow(
         wireControls()
         showInitialValues()
         frame.contentPane = contentPanel
-        updatePiperPanelVisibility(ConfigService.userSettings.backend)
+        updateBackendPanels(ConfigService.userSettings.backend)
         frame.setLocationRelativeTo(null)
     }
 
     /**
      * Shows the window and brings it to the front. Loads the voice list if it is not loaded yet,
-     * refreshes the Piper download panel when Piper is active, and refreshes the subtitles section.
+     * refreshes the active backend panel, and refreshes the subtitles section.
      */
     fun show() {
         refreshSubtitles()
@@ -188,10 +198,14 @@ class SettingsWindow(
         populating = true
         try {
             backendBox.selectedItem = activeBackend
+            googleApiKeyField.text = ConfigService.userSettings.googleApiKey
+            googleShowKeyToggle.isSelected = false
+            googleApiKeyField.echoChar = googleApiKeyEchoChar
+            googleShowKeyToggle.text = "Show"
         } finally {
             populating = false
         }
-        updatePiperPanelVisibility(activeBackend)
+        updateBackendPanels(activeBackend)
         if (ttsService == null && loadJob?.isActive != true) {
             loadVoices()
         }
@@ -260,6 +274,9 @@ class SettingsWindow(
         add(JLabel("Backend"), 10)
         add(backendBox, 4)
 
+        buildGooglePanel()
+        add(googlePanel, 10)
+
         buildPiperPanel()
         add(piperPanel, 10)
 
@@ -298,6 +315,46 @@ class SettingsWindow(
         piperCatalogBox.renderer = PiperVoiceRenderer()
         statusLabel.font = statusLabel.font.deriveFont(12f)
         statusLabel.foreground = Theme.muted
+    }
+
+    /** Builds the collapsible Google Cloud BYOK API key panel. */
+    private fun buildGooglePanel() {
+        googlePanel.border =
+            BorderFactory.createCompoundBorder(
+                BorderFactory.createTitledBorder("Google Cloud"),
+                BorderFactory.createEmptyBorder(6, 8, 8, 8),
+            )
+        val c =
+            GridBagConstraints().apply {
+                gridx = 0
+                weightx = 1.0
+                fill = GridBagConstraints.HORIZONTAL
+                anchor = GridBagConstraints.NORTHWEST
+            }
+
+        fun addRow(
+            component: Component,
+            top: Int,
+        ) {
+            c.insets = Insets(top, 0, 0, 0)
+            googlePanel.add(component, c)
+        }
+
+        addRow(JLabel("API key"), 0)
+
+        val actions = JPanel(FlowLayout(FlowLayout.TRAILING, 6, 0))
+        actions.add(googleShowKeyToggle)
+        actions.add(googleApplyKeyButton)
+
+        val keyRow = JPanel(BorderLayout(8, 0))
+        keyRow.add(googleApiKeyField, BorderLayout.CENTER)
+        keyRow.add(actions, BorderLayout.EAST)
+        addRow(keyRow, 4)
+
+        googleHintLabel.font = googleHintLabel.font.deriveFont(12f)
+        googleHintLabel.foreground = Theme.muted
+        refreshGoogleHint()
+        addRow(googleHintLabel, 4)
     }
 
     /** Builds the collapsible Piper download and model management panel. */
@@ -412,6 +469,14 @@ class SettingsWindow(
                 }
             }
         }
+        googleShowKeyToggle.addActionListener {
+            val reveal = googleShowKeyToggle.isSelected
+            googleApiKeyField.echoChar = if (reveal) 0.toChar() else googleApiKeyEchoChar
+            googleShowKeyToggle.text = if (reveal) "Hide" else "Show"
+        }
+        googleApiKeyField.addActionListener { applyGoogleApiKey() }
+        googleApplyKeyButton.addActionListener { applyGoogleApiKey() }
+
         piperRuntimeButton.addActionListener { downloadPiperRuntime() }
         piperLanguageFilterBox.addActionListener {
             if (!populating) {
@@ -449,6 +514,7 @@ class SettingsWindow(
         populating = true
         try {
             backendBox.selectedItem = settings.backend
+            googleApiKeyField.text = settings.googleApiKey
             speedSlider.value = (settings.speed / SPEED_STEP).roundToInt()
             pitchSlider.value = (settings.pitch / PITCH_STEP).roundToInt()
             volumeSlider.value = (volume / VOLUME_STEP).roundToInt()
@@ -461,15 +527,50 @@ class SettingsWindow(
         setVoiceControlsEnabled(false, supportsPitch = true)
     }
 
-    /** Shows or hides the Piper downloads section and packs the window to fit cleanly. */
-    private fun updatePiperPanelVisibility(backendId: TtsBackendId) {
+    /** Shows the panel for [backendId], hides the other backend panel, and packs the window. */
+    private fun updateBackendPanels(backendId: TtsBackendId) {
+        val showGoogle = backendId == TtsBackendId.GOOGLE
         val showPiper = backendId == TtsBackendId.PIPER
+        if (showGoogle) {
+            refreshGoogleHint()
+        }
         if (showPiper) {
             refreshPiperRuntimeStatus()
             refreshInstalledPiperKeysAsync()
         }
+        googlePanel.isVisible = showGoogle
         piperPanel.isVisible = showPiper
         resizeFrame()
+    }
+
+    /** Updates the hint text inside the Google Cloud panel based on whether a key is saved. */
+    private fun refreshGoogleHint() {
+        val hasKey = ConfigService.userSettings.googleApiKey.isNotBlank()
+        googleHintLabel.foreground = Theme.muted
+        googleHintLabel.text =
+            if (hasKey) {
+                "Stored locally in settings.json. Restrict key to Cloud Text-to-Speech API."
+            } else {
+                "Enter a Google Cloud API key restricted to Cloud Text-to-Speech API."
+            }
+    }
+
+    /** Saves the entered Google Cloud API key and reconnects the Google backend. */
+    private fun applyGoogleApiKey() {
+        val apiKey = String(googleApiKeyField.password).trim()
+        googleApiKeyField.text = apiKey
+        ConfigService.userSettings.googleApiKey = apiKey
+        ConfigService.saveUserSettings()
+        refreshGoogleHint()
+        if (apiKey.isEmpty()) {
+            loadJob?.cancel()
+            ttsProvider.invalidate()
+            ttsService = null
+            setVoiceControlsEnabled(false, supportsPitch = true)
+            showError("Google Cloud API key cleared. Paste a key to load voices.")
+            return
+        }
+        switchBackend(TtsBackendId.GOOGLE)
     }
 
     /** Recomputes the window height for the fixed [CONTENT_WIDTH] after toggling sections. */
@@ -485,7 +586,7 @@ class SettingsWindow(
         loadJob?.cancel()
         ttsService = null
         setVoiceControlsEnabled(false, supportsPitch = backendId == TtsBackendId.GOOGLE)
-        updatePiperPanelVisibility(backendId)
+        updateBackendPanels(backendId)
 
         loadJob =
             scope.launch {
