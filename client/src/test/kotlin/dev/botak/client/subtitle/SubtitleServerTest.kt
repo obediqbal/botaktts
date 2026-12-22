@@ -177,6 +177,19 @@ class SubtitleServerTest {
     }
 
     @Test
+    fun `non-GET requests return 405 on page and event endpoints`() {
+        withServer { server ->
+            for (method in listOf("HEAD", "POST")) {
+                for (path in listOf("/", "/events")) {
+                    val connection = open(server, path)
+                    connection.requestMethod = method
+                    assertEquals(405, connection.responseCode, "$method $path should return 405")
+                }
+            }
+        }
+    }
+
+    @Test
     fun `start throws when the port is already in use`() {
         ServerSocket(0, 1, InetAddress.getLoopbackAddress()).use { occupied ->
             val server = SubtitleServer(port = occupied.localPort)

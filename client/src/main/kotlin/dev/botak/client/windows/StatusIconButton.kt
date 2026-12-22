@@ -12,6 +12,7 @@ import java.awt.event.MouseAdapter
 import java.awt.event.MouseEvent
 import java.awt.geom.Arc2D
 import javax.swing.JComponent
+import javax.swing.SwingUtilities
 import javax.swing.Timer
 
 /**
@@ -73,8 +74,8 @@ class StatusIconButton(
         preferredSize = Dimension(COMPONENT_SIZE, COMPONENT_SIZE)
         addMouseListener(
             object : MouseAdapter() {
-                override fun mouseClicked(e: MouseEvent) {
-                    if (state == State.PLAYING) onStop()
+                override fun mousePressed(e: MouseEvent) {
+                    if (SwingUtilities.isLeftMouseButton(e) && state == State.PLAYING) onStop()
                 }
             },
         )

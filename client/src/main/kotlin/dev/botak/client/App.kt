@@ -233,7 +233,11 @@ private class App : SubtitleControl {
                     throw e
                 } catch (e: Exception) {
                     LOGGER.warn("Update download failed", e)
-                    updateState = UpdateUiState.Error("Couldn't download the update.")
+                    updateState =
+                        UpdateUiState.Error(
+                            message = "Couldn't download the update.",
+                            title = "Couldn't download the update",
+                        )
                 }
             }
     }

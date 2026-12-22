@@ -285,22 +285,22 @@ class SettingsWindow(
             }
         }
         speedSlider.addChangeListener {
-            val speed = (speedSlider.value * SPEED_STEP).coerceIn(0.25, 4.0)
-            speedLabel.text = "Speed: %.2f".format(speed)
+            val speed = ((speedSlider.value * SPEED_STEP * 100).roundToInt() / 100.0).coerceIn(0.25, 4.0)
+            updateSpeedLabel(speed)
             if (!populating && !speedSlider.valueIsAdjusting) {
                 ttsService?.speed = speed
             }
         }
         pitchSlider.addChangeListener {
             val pitch = (pitchSlider.value * PITCH_STEP).coerceIn(-20.0, 20.0)
-            pitchLabel.text = "Pitch: %.1f".format(pitch)
+            updatePitchLabel(pitch)
             if (!populating && !pitchSlider.valueIsAdjusting) {
                 ttsService?.pitch = pitch
             }
         }
         volumeSlider.addChangeListener {
-            val volume = (volumeSlider.value * VOLUME_STEP).coerceIn(0f, 2f)
-            volumeLabel.text = "Volume: ${(volume * 100).roundToInt()}%"
+            val volume = ((volumeSlider.value * VOLUME_STEP * 100).roundToInt() / 100f).coerceIn(0f, 2f)
+            updateVolumeLabel(volume)
             if (!populating) {
                 audioStreamService.volumeFactor = volume
                 if (!volumeSlider.valueIsAdjusting) {
@@ -312,7 +312,6 @@ class SettingsWindow(
         subtitlesCheckBox.addActionListener {
             if (!populating) {
                 subtitles.setEnabled(subtitlesCheckBox.isSelected)
-                refreshSubtitles()
             }
         }
         copyUrlButton.addActionListener {
@@ -327,20 +326,34 @@ class SettingsWindow(
      */
     private fun showInitialValues() {
         val settings = ConfigService.userSettings
+        val volume = audioStreamService.volumeFactor
         populating = true
         try {
-            // Move each slider off its target first so the change listener always fires and
-            // fills in the label, even when the target equals the slider's default value.
-            speedSlider.value = speedSlider.minimum
             speedSlider.value = (settings.speed / SPEED_STEP).roundToInt()
-            pitchSlider.value = pitchSlider.minimum
             pitchSlider.value = (settings.pitch / PITCH_STEP).roundToInt()
-            volumeSlider.value = volumeSlider.maximum
-            volumeSlider.value = (audioStreamService.volumeFactor / VOLUME_STEP).roundToInt()
+            volumeSlider.value = (volume / VOLUME_STEP).roundToInt()
         } finally {
             populating = false
         }
+        updateSpeedLabel(settings.speed)
+        updatePitchLabel(settings.pitch)
+        updateVolumeLabel(volume)
         setVoiceControlsEnabled(false)
+    }
+
+    /** Formats and displays [speed] on the speed slider label. */
+    private fun updateSpeedLabel(speed: Double) {
+        speedLabel.text = "Speed: %.2f".format(speed)
+    }
+
+    /** Formats and displays [pitch] on the pitch slider label. */
+    private fun updatePitchLabel(pitch: Double) {
+        pitchLabel.text = "Pitch: %.1f".format(pitch)
+    }
+
+    /** Formats and displays [volume] on the volume slider label. */
+    private fun updateVolumeLabel(volume: Float) {
+        volumeLabel.text = "Volume: ${(volume * 100).roundToInt()}%"
     }
 
     /**
@@ -367,7 +380,7 @@ class SettingsWindow(
                     }
                     ttsService = service
                     setVoiceControlsEnabled(true)
-                    statusLabel.text = " "
+                    clearStatus()
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Exception) {
@@ -388,7 +401,7 @@ class SettingsWindow(
     ) {
         try {
             service.selectVoice(language, voice)
-            statusLabel.text = " "
+            clearStatus()
         } catch (e: IllegalArgumentException) {
             LOGGER.warn("Failed to select voice", e)
             showError("Couldn't select voice: ${e.message}")
@@ -409,10 +422,13 @@ class SettingsWindow(
             previewButton.text = "Loading…"
             try {
                 val service = ttsProvider.get()
+                if (ttsService == null && loadJob?.isActive != true) {
+                    loadVoices()
+                }
                 val audio = withContext(Dispatchers.IO) { service.synthesizeSpeech(text) }
                 previewButton.text = "Playing…"
                 audioStreamService.streamToSpeakers(audio, service.sampleRateHz.toFloat())
-                statusLabel.text = " "
+                clearStatus()
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -423,6 +439,12 @@ class SettingsWindow(
                 previewButton.isEnabled = true
             }
         }
+    }
+
+    /** Clears the status line and any previous error tooltip. */
+    private fun clearStatus() {
+        statusLabel.text = " "
+        statusLabel.toolTipText = null
     }
 
     /** Shows [message] on the status line as an error; the full text is available as a tooltip. */

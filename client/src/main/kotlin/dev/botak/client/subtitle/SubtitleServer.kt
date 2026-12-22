@@ -8,7 +8,6 @@ import org.slf4j.LoggerFactory
 import java.io.IOException
 import java.net.InetAddress
 import java.net.InetSocketAddress
-import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.ScheduledExecutorService
@@ -79,11 +78,19 @@ class SubtitleServer(
             """.trimIndent()
     }
 
+    /** Wraps an open event stream so writes are serialized per client and stale events are skipped. */
+    private class Client(
+        val exchange: HttpExchange,
+        var lastSeq: Long = -1L,
+        @Volatile var closed: Boolean = false,
+    )
+
     private val lock = Any()
-    private val clients = CopyOnWriteArrayList<HttpExchange>()
+    private val clients = mutableListOf<Client>()
     private var server: HttpServer? = null
     private var requestExecutor: ExecutorService? = null
     private var heartbeat: ScheduledExecutorService? = null
+    private var nextSeq = 0L
 
     @Volatile
     private var currentText = ""
@@ -128,18 +135,25 @@ class SubtitleServer(
 
     /** Stops listening and disconnects every connected page. Does nothing if not running. */
     fun stop() {
+        val httpServer: HttpServer
+        val executor: ExecutorService?
+        val scheduler: ScheduledExecutorService?
+        val toClose: List<Client>
         synchronized(lock) {
-            val httpServer = server ?: return
-            heartbeat?.shutdownNow()
-            clients.forEach { it.close() }
+            httpServer = server ?: return
+            scheduler = heartbeat
+            executor = requestExecutor
+            toClose = clients.toList()
             clients.clear()
-            httpServer.stop(0)
-            requestExecutor?.shutdownNow()
             server = null
             requestExecutor = null
             heartbeat = null
-            LOGGER.info("Subtitle server stopped")
         }
+        scheduler?.shutdownNow()
+        toClose.forEach { closeClient(it) }
+        httpServer.stop(0)
+        executor?.shutdownNow()
+        LOGGER.info("Subtitle server stopped")
     }
 
     /**
@@ -151,15 +165,26 @@ class SubtitleServer(
      * @param text The text to show; empty to clear the subtitle.
      */
     fun publish(text: String) {
-        currentText = text
-        broadcast(event(text))
+        val message = event(text)
+        val seq: Long
+        val snapshot: List<Client>
+        synchronized(lock) {
+            seq = ++nextSeq
+            currentText = text
+            snapshot = clients.toList()
+        }
+        sendToAll(snapshot, seq, message)
     }
 
-    /** Serves the subtitle page at exactly `/`; any other path under it is a 404. */
+    /** Serves the subtitle page at exactly `/` for `GET` requests. */
     private fun handlePage(exchange: HttpExchange) {
         exchange.use {
             if (exchange.requestURI.path != "/") {
                 exchange.sendResponseHeaders(404, -1)
+                return
+            }
+            if (exchange.requestMethod != "GET") {
+                exchange.sendResponseHeaders(405, -1)
                 return
             }
             val body = PAGE.toByteArray(Charsets.UTF_8)
@@ -175,33 +200,82 @@ class SubtitleServer(
      * open so later [publish] calls can write to it.
      */
     private fun handleEvents(exchange: HttpExchange) {
+        if (exchange.requestMethod != "GET") {
+            exchange.use { it.sendResponseHeaders(405, -1) }
+            return
+        }
+        if (!isRunning) {
+            exchange.close()
+            return
+        }
         try {
             exchange.responseHeaders.add("Content-Type", "text/event-stream; charset=utf-8")
             exchange.responseHeaders.add("Cache-Control", "no-cache")
             exchange.sendResponseHeaders(200, 0)
-            synchronized(lock) {
-                // Sent under the lock so the first event cannot interleave with, or be overtaken
-                // by, a broadcast that carries newer text.
-                write(exchange, event(currentText))
-                clients.add(exchange)
-            }
         } catch (e: IOException) {
             exchange.close()
+            return
+        }
+        val client: Client
+        val seq: Long
+        val message: String
+        synchronized(lock) {
+            if (server == null) {
+                exchange.close()
+                return
+            }
+            client = Client(exchange)
+            seq = nextSeq
+            message = event(currentText)
+            clients.add(client)
+        }
+        sendToClient(client, seq, message)
+    }
+
+    /** Writes [message] to every connected page outside [lock] so a slow reader cannot stall the server. */
+    private fun broadcast(message: String) {
+        val snapshot = synchronized(lock) { clients.toList() }
+        sendToAll(snapshot, seq = null, message = message)
+    }
+
+    /** Delivers [message] to each client in [snapshot], using [seq] to skip overtaken events. */
+    private fun sendToAll(
+        snapshot: List<Client>,
+        seq: Long?,
+        message: String,
+    ) {
+        snapshot.forEach { sendToClient(it, seq, message) }
+    }
+
+    /** Writes [message] to [client], dropping it if its connection has closed. */
+    private fun sendToClient(
+        client: Client,
+        seq: Long?,
+        message: String,
+    ) {
+        if (client.closed) return
+        val failed =
+            try {
+                synchronized(client) {
+                    if (client.closed) return
+                    if (seq != null && seq <= client.lastSeq) return
+                    write(client.exchange, message)
+                    if (seq != null) client.lastSeq = seq
+                }
+                false
+            } catch (e: IOException) {
+                true
+            }
+        if (failed) {
+            synchronized(lock) { clients.remove(client) }
+            closeClient(client)
         }
     }
 
-    /** Writes [message] to every connected page, dropping the ones whose connection has closed. */
-    private fun broadcast(message: String) {
-        synchronized(lock) {
-            clients.forEach { client ->
-                try {
-                    write(client, message)
-                } catch (e: IOException) {
-                    clients.remove(client)
-                    client.close()
-                }
-            }
-        }
+    /** Marks [client] closed and closes its underlying exchange. */
+    private fun closeClient(client: Client) {
+        client.closed = true
+        client.exchange.close()
     }
 
     /** Writes [message] to [exchange] and flushes it so the page receives it immediately. */

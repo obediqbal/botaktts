@@ -72,9 +72,11 @@ sealed interface UpdateUiState {
      * The check or download failed.
      *
      * @property message A friendly, non-technical summary.
+     * @property title Heading shown above [message]. Defaults to `"Couldn't check for updates"`.
      */
     data class Error(
         val message: String,
+        val title: String = "Couldn't check for updates",
     ) : UpdateUiState
 }
 
@@ -180,7 +182,7 @@ class UpdateWindow(
             }
 
             is UpdateUiState.Error -> {
-                content.add(heading("Couldn't check for updates"))
+                content.add(heading(state.title))
                 content.add(Box.createVerticalStrut(12))
                 content.add(leftAligned(JLabel(state.message)))
                 content.add(Box.createVerticalStrut(12))

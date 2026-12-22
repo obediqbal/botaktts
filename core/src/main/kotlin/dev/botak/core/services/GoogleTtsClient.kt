@@ -43,9 +43,11 @@ data class AudioConfig(
 }
 
 /**
- * Raised when the Google Cloud Text-to-Speech API answers a request with a non-2xx response.
+ * Raised when the Google Cloud Text-to-Speech API returns a non-2xx response or a malformed 2xx
+ * response (such as a synthesis response without `audioContent`).
  *
- * @property httpCode The HTTP status code of the response (e.g. `400`).
+ * @property httpCode The HTTP status code of the response (e.g. `400`, or `200` when the body was
+ *   missing required fields).
  * @property status The canonical Google API status name from the error body (e.g.
  *   `"INVALID_ARGUMENT"`), or `null` when the body carried none.
  * @param message The error message from the error body, or a generic `HTTP <code>` description
