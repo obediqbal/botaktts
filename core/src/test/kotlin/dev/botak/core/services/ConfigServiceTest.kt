@@ -4,6 +4,8 @@ import com.fasterxml.jackson.databind.ObjectMapper
 import java.io.File
 import java.nio.file.Files
 import java.nio.file.Path
+import java.nio.file.attribute.PosixFileAttributeView
+import java.nio.file.attribute.PosixFilePermission
 import kotlin.test.AfterTest
 import kotlin.test.BeforeTest
 import kotlin.test.Test
@@ -264,9 +266,11 @@ class ConfigServiceTest {
         // reset optional fields so round-trip equality holds regardless of prior singleton state
         val originalBackend = ConfigService.userSettings.backend
         val originalVoices = ConfigService.userSettings.backendVoices.toMutableMap()
+        val originalGoogleApiKey = ConfigService.userSettings.googleApiKey
         ConfigService.userSettings.subtitlesEnabled = false
         ConfigService.userSettings.backend = TtsBackendId.GOOGLE
         ConfigService.userSettings.backendVoices.clear()
+        ConfigService.userSettings.googleApiKey = ""
 
         try {
             ConfigService.saveUserSettings()
@@ -292,6 +296,7 @@ class ConfigServiceTest {
             ConfigService.userSettings.backend = originalBackend
             ConfigService.userSettings.backendVoices.clear()
             ConfigService.userSettings.backendVoices.putAll(originalVoices)
+            ConfigService.userSettings.googleApiKey = originalGoogleApiKey
         }
     }
 
@@ -455,6 +460,36 @@ class ConfigServiceTest {
         } finally {
             ConfigService.userSettings.googleApiKey = originalKey
         }
+    }
+
+    /** Saved settings file is restricted to owner read/write on POSIX filesystems. */
+    @Test
+    fun `saveUserSettings restricts file permissions to owner on posix`() {
+        if (Files.getFileAttributeView(tempDir, PosixFileAttributeView::class.java) == null) return
+
+        ConfigService.saveUserSettings()
+
+        val permissions = Files.getPosixFilePermissions(ConfigService.settingsFile.toPath())
+        assertEquals(
+            setOf(PosixFilePermission.OWNER_READ, PosixFilePermission.OWNER_WRITE),
+            permissions,
+        )
+    }
+
+    /** String formatting redacts a non-empty Google Cloud API key. */
+    @Test
+    fun `UserSettings toString redacts googleApiKey`() {
+        val withKey =
+            ConfigService.UserSettings(
+                languageCode = "en-US",
+                voiceName = "en-US-Wavenet-D",
+                pitch = 0.0,
+                speed = 1.0,
+                volume = 1.0f,
+                googleApiKey = "secret-key-value",
+            )
+        assertFalse(withKey.toString().contains("secret-key-value"))
+        assertTrue(withKey.toString().contains("<redacted>"))
     }
 
     /** Backend id and per-backend voice selections round-trip through save and load. */

@@ -76,7 +76,7 @@ internal class GoogleTtsClient(
      * Fetches every voice the API offers.
      *
      * @return the available [Voice]s; voices without a name are skipped.
-     * @throws TtsApiException if the API answers with a non-2xx response.
+     * @throws TtsApiException if the API key is blank or the API answers with a non-2xx response.
      * @throws java.io.IOException if the request fails at the network level.
      */
     fun listVoices(): List<Voice> {
@@ -99,7 +99,8 @@ internal class GoogleTtsClient(
      * @param voiceName Name of the voice to speak with.
      * @param audioConfig Audio output settings.
      * @return the decoded `audioContent` of the response. For `LINEAR16` this is a WAV stream.
-     * @throws TtsApiException if the API answers with a non-2xx response or without audio content.
+     * @throws TtsApiException if the API key is blank, the API answers with a non-2xx response, or
+     *   the response omits audio content.
      * @throws java.io.IOException if the request fails at the network level.
      */
     fun synthesize(

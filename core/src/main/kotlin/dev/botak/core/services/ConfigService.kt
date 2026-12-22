@@ -5,7 +5,11 @@ import com.fasterxml.jackson.databind.ObjectMapper
 import com.typesafe.config.ConfigFactory
 import org.slf4j.LoggerFactory
 import java.io.File
+import java.nio.file.Files
 import java.nio.file.Paths
+import java.nio.file.attribute.PosixFileAttributeView
+import java.nio.file.attribute.PosixFilePermission
+import java.nio.file.attribute.PosixFilePermissions
 
 /**
  * Central configuration provider for the BotakTTS application.
@@ -24,6 +28,7 @@ import java.nio.file.Paths
 object ConfigService {
     private val LOGGER by lazy { LoggerFactory.getLogger(ConfigService::class.java) }
     private val objectMapper = ObjectMapper()
+    private val OWNER_READ_WRITE = setOf(PosixFilePermission.OWNER_READ, PosixFilePermission.OWNER_WRITE)
 
     // App data directory management
     private val appDataDir: String by lazy {
@@ -92,7 +97,15 @@ object ConfigService {
         var backend: TtsBackendId = TtsBackendId.GOOGLE,
         var backendVoices: MutableMap<String, VoiceSelection> = mutableMapOf(),
         var googleApiKey: String = "",
-    )
+    ) {
+        /** Returns a string representation with [googleApiKey] redacted when set. */
+        override fun toString(): String {
+            val maskedKey = if (googleApiKey.isEmpty()) "" else "<redacted>"
+            return "UserSettings(languageCode=$languageCode, voiceName=$voiceName, pitch=$pitch, " +
+                "speed=$speed, volume=$volume, subtitlesEnabled=$subtitlesEnabled, " +
+                "backend=$backend, backendVoices=$backendVoices, googleApiKey=$maskedKey)"
+        }
+    }
 
     /**
      * Loads the user settings from the settings file, falling back to the defaults defined in
@@ -204,6 +217,7 @@ object ConfigService {
      */
     fun saveUserSettings() {
         try {
+            createRestrictedFileIfMissing(settingsFile)
             objectMapper.writerWithDefaultPrettyPrinter().writeValue(settingsFile, userSettings)
             restrictToOwner(settingsFile)
             LOGGER.info("Saved user settings to ${settingsFile.absolutePath}")
@@ -212,8 +226,27 @@ object ConfigService {
         }
     }
 
+    /** Creates [file] with owner-only POSIX permissions when it does not yet exist and POSIX is supported. */
+    private fun createRestrictedFileIfMissing(file: File) {
+        val path = file.toPath()
+        if (Files.exists(path)) return
+        val parent = path.parent
+        if (parent != null && Files.getFileAttributeView(parent, PosixFileAttributeView::class.java) != null) {
+            Files.createFile(path, PosixFilePermissions.asFileAttribute(OWNER_READ_WRITE))
+        }
+    }
+
     /** Tightens [file] permissions so only the owning user can read or write it. */
     private fun restrictToOwner(file: File) {
+        val path = file.toPath()
+        if (Files.getFileAttributeView(path, PosixFileAttributeView::class.java) != null) {
+            try {
+                Files.setPosixFilePermissions(path, OWNER_READ_WRITE)
+            } catch (e: Exception) {
+                LOGGER.warn("Could not restrict permissions on ${file.absolutePath}: ${e.message}")
+            }
+            return
+        }
         file.setReadable(false, false)
         file.setReadable(true, true)
         file.setWritable(false, false)

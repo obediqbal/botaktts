@@ -199,6 +199,9 @@ class SettingsWindow(
         try {
             backendBox.selectedItem = activeBackend
             googleApiKeyField.text = ConfigService.userSettings.googleApiKey
+            googleShowKeyToggle.isSelected = false
+            googleApiKeyField.echoChar = googleApiKeyEchoChar
+            googleShowKeyToggle.text = "Show"
         } finally {
             populating = false
         }
@@ -561,6 +564,7 @@ class SettingsWindow(
         refreshGoogleHint()
         if (apiKey.isEmpty()) {
             loadJob?.cancel()
+            ttsProvider.invalidate()
             ttsService = null
             setVoiceControlsEnabled(false, supportsPitch = true)
             showError("Google Cloud API key cleared. Paste a key to load voices.")

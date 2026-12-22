@@ -29,8 +29,7 @@ Business logic and services:
 - **TTSService**: Google Cloud TTS integration, voice/language selection, pitch/speed adjustment
 - **GoogleTtsClient**: Minimal JSON-over-HTTPS client for the Google Cloud TTS REST API (`/v1/voices`, `/v1/text:synthesize`)
 - **AudioStreamService**: Streams PCM audio to virtual audio devices using Java Sound API
-- **ConfigService**: User settings persistence (JSON) in platform-specific app data directories
-- **CredentialsService**: OAuth token management via remote token issuer function
+- **ConfigService**: User settings persistence (JSON, including the user's Google Cloud API key) in platform-specific app data directories
 
 ### Client Module (`client/`)
 Desktop GUI using Swing (FlatLaf dark theme):
@@ -70,13 +69,13 @@ User settings stored in platform-specific locations:
 - macOS: `~/Library/Application Support/Botak TTS/`
 - Linux: `~/.config/botak-tts/`
 
-Default config in `core/src/main/resources/application.conf` (token issuer URL, TTS API URL, OBS subtitle port, default voice settings). Each key can be overridden with a JVM system property, e.g. `-DttsApiUrl=...`.
+Default config in `core/src/main/resources/application.conf` (TTS API URL, OBS subtitle port, default voice settings). Each key can be overridden with a JVM system property, e.g. `-DttsApiUrl=...`.
 
 ## Platform Notes
 
 - Windows focus forcing uses Win32 API (Utils.kt) - not portable
 - Virtual audio cable (VB-Audio Cable) required for virtual microphone functionality
-- Token issuer function: `https://us-central1-tts-botak.cloudfunctions.net/token-issuer-function`
+- Google Cloud backend authenticates with a user-supplied API key sent via `X-Goog-Api-Key`
 
 ## Documentation
 
