@@ -1,6 +1,5 @@
 package dev.botak.core.services
 
-import com.google.auth.oauth2.AccessToken
 import io.mockk.every
 import io.mockk.mockkObject
 import io.mockk.unmockkObject
@@ -12,7 +11,6 @@ import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
-import kotlin.test.assertNotNull
 import kotlin.test.assertTrue
 
 /**
@@ -145,23 +143,23 @@ class CredentialsServiceTest {
     }
 
     // ---------------------------------------------------------------------------------------------
-    // obtainCredentials()
+    // obtainAccessToken()
     // ---------------------------------------------------------------------------------------------
 
     /**
-     * When the cached token is non-expired, the `cachedCredentials` getter returns `null`
-     * without building credentials (the getter only refreshes when the token is expired), so
-     * [CredentialsService.obtainCredentials] throws `RuntimeException("Failed to obtain credentials")`.
-     *
-     * This reflects current implementation behavior: production code always starts from an
-     * empty/expired token which forces a fetch, so this edge case never arises in practice.
+     * When the cached token is non-expired, [CredentialsService.obtainAccessToken] returns it
+     * as-is without contacting the token issuer.
      */
     @Test
-    fun `obtainCredentials throws when token is non-expired and cache is empty`() {
-        val future = Date.from(Instant.now().plusSeconds(3600))
-        val service = CredentialsService(AccessToken("token", future))
-        val ex = assertFailsWith<RuntimeException> { service.obtainCredentials() }
-        assertEquals("Failed to obtain credentials", ex.message)
+    fun `obtainAccessToken returns the cached token without a request when it is non-expired`() {
+        withMockServer { server ->
+            val future = Date.from(Instant.now().plusSeconds(3600))
+            val cached = AccessToken("token", future)
+            val service = CredentialsService(cached)
+
+            assertEquals(cached, service.obtainAccessToken())
+            assertEquals(0, server.requestCount)
+        }
     }
 
     // ---------------------------------------------------------------------------------------------
@@ -217,11 +215,11 @@ class CredentialsServiceTest {
     }
 
     /**
-     * A 200 with an empty body surfaces as a Jackson parse error rather than the
+     * A 200 with an empty body surfaces as a missing-field error rather than the
      * `"Empty response body"` guard: OkHttp's `ResponseBody.string()` returns `""` (not `null`)
      * for an empty body, so the `?: throw RuntimeException("Empty response body")` null-check in
-     * [CredentialsService.fetchAccessToken] does not fire and Jackson fails to deserialize the
-     * empty string. The `"Empty response body"` branch is only reachable when `response.body`
+     * [CredentialsService.fetchAccessToken] does not fire and the empty document has no
+     * `accessToken` field. The `"Empty response body"` branch is only reachable when `response.body`
      * itself is `null`, which MockWebServer never produces — so this test pins the observable
      * behavior for an empty body: it throws, but not that specific message.
      */
@@ -233,8 +231,24 @@ class CredentialsServiceTest {
             server.enqueue(MockResponse().setBody(""))
 
             val ex = assertFailsWith<Exception> { service.fetchAccessToken() }
-            // Not the "Empty response body" message — a Jackson deserialization failure instead.
-            assertFalse(ex.message == "Empty response body")
+            // Not the "Empty response body" message — the missing-field failure instead.
+            assertEquals("Token response is missing accessToken", ex.message)
+        }
+    }
+
+    /**
+     * A 200 whose JSON lacks `expirationTimestamp` is rejected instead of yielding a token that
+     * never expires.
+     */
+    @Test
+    fun `fetchAccessToken throws when expirationTimestamp is missing`() {
+        withMockServer { server ->
+            val service = CredentialsService()
+
+            server.enqueue(MockResponse().setBody("""{"accessToken":"abc123"}"""))
+
+            val ex = assertFailsWith<RuntimeException> { service.fetchAccessToken() }
+            assertEquals("Token response is missing expirationTimestamp", ex.message)
         }
     }
 
@@ -258,26 +272,27 @@ class CredentialsServiceTest {
 
     /**
      * Starting from the default empty token, [CredentialsService.isCredentialsValid] is `false`
-     * and a call to [CredentialsService.obtainCredentials] triggers a refresh against the mock
-     * token issuer, yielding a non-null [com.google.auth.oauth2.GoogleCredentials] whose
-     * access token value matches the mocked response.
+     * and a call to [CredentialsService.obtainAccessToken] triggers a refresh against the mock
+     * token issuer, yielding an [AccessToken] whose value matches the mocked response. A second
+     * call reuses that token while it is still valid.
      */
     @Test
-    fun `obtainCredentials refreshes from empty token via mock token issuer`() {
+    fun `obtainAccessToken refreshes from empty token via mock token issuer`() {
         withMockServer { server ->
             val service = CredentialsService()
 
             assertFalse(service.isCredentialsValid())
 
             server.enqueue(
-                MockResponse().setBody("""{"accessToken":"abc123","expirationTimestamp":1000}"""),
+                MockResponse().setBody(
+                    """{"accessToken":"abc123","expirationTimestamp":${Instant.now().epochSecond + 3600}}""",
+                ),
             )
 
-            val credentials = service.obtainCredentials()
-
-            assertNotNull(credentials)
-            assertNotNull(credentials.accessToken)
-            assertEquals("abc123", credentials.accessToken.tokenValue)
+            assertEquals("abc123", service.obtainAccessToken().tokenValue)
+            assertTrue(service.isCredentialsValid())
+            assertEquals("abc123", service.obtainAccessToken().tokenValue)
+            assertEquals(1, server.requestCount)
         }
     }
 }

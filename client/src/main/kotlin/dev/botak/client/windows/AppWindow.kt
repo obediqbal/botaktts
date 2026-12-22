@@ -1,333 +1,311 @@
 package dev.botak.client.windows
 
-import androidx.compose.desktop.ui.tooling.preview.Preview
-import androidx.compose.foundation.ExperimentalFoundationApi
-import androidx.compose.foundation.gestures.detectDragGestures
-import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.fillMaxHeight
-import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.wrapContentHeight
-import androidx.compose.foundation.layout.wrapContentWidth
-import androidx.compose.foundation.text.KeyboardActions
-import androidx.compose.foundation.text.KeyboardOptions
-import androidx.compose.material.Card
-import androidx.compose.material.CircularProgressIndicator
-import androidx.compose.material.Icon
-import androidx.compose.material.IconButton
-import androidx.compose.material.MaterialTheme
-import androidx.compose.material.OutlinedTextField
-import androidx.compose.material.Text
-import androidx.compose.material.TextFieldDefaults
-import androidx.compose.runtime.Composable
-import androidx.compose.runtime.DisposableEffect
-import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
-import androidx.compose.runtime.setValue
-import androidx.compose.ui.Alignment
-import androidx.compose.ui.Modifier
-import androidx.compose.ui.awt.ComposeWindow
-import androidx.compose.ui.focus.FocusRequester
-import androidx.compose.ui.focus.focusRequester
-import androidx.compose.ui.focus.onFocusChanged
-import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.input.pointer.pointerInput
-import androidx.compose.ui.platform.LocalFocusManager
-import androidx.compose.ui.res.painterResource
-import androidx.compose.ui.text.input.ImeAction
-import androidx.compose.ui.text.style.TextOverflow
-import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
-import androidx.compose.ui.window.Window
+import com.formdev.flatlaf.FlatClientProperties
 import dev.botak.client.AppState
+import dev.botak.client.SpeakerIcon
+import dev.botak.client.Theme
+import dev.botak.client.TtsProvider
 import dev.botak.client.forceFocusToWindow
-import dev.botak.client.registerGlobalHotkey
-import dev.botak.client.unregisterGlobalHotkey
 import dev.botak.core.services.AudioStreamService
-import dev.botak.core.services.TTSService
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
-import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import org.slf4j.LoggerFactory
-import java.awt.Dimension
-import java.awt.MouseInfo
+import java.awt.BorderLayout
+import java.awt.Color
+import java.awt.Graphics
+import java.awt.Graphics2D
+import java.awt.GraphicsDevice
+import java.awt.GraphicsEnvironment
 import java.awt.Point
+import java.awt.RenderingHints
+import java.awt.event.MouseAdapter
+import java.awt.event.MouseEvent
+import java.awt.event.WindowAdapter
 import java.awt.event.WindowEvent
 import java.awt.event.WindowFocusListener
-import javax.swing.SwingUtilities
+import javax.swing.BorderFactory
+import javax.swing.JFrame
+import javax.swing.JLabel
+import javax.swing.JPanel
+import javax.swing.JPopupMenu
+import javax.swing.JTextField
+import javax.swing.UIManager
+import javax.swing.WindowConstants
 
 private val LOGGER = LoggerFactory.getLogger("dev.botak.client.AppWindow")
 
+/** Width of the input window in pixels; the height follows from its content. */
+private const val WINDOW_WIDTH = 500
+
+/** Corner radius of the input card in pixels. */
+private const val CARD_ARC = 16
+
 /**
- * The main floating input window for the BotakTTS application.
+ * The main floating input window of the BotakTTS application.
  *
- * Renders a transparent, undecorated, always-on-top window containing the text input that drives
- * TTS playback. The window is hidden/shown by the global `Ctrl+Shift+H` hotkey and when it gains
- * focus the text field is focused automatically so the user can type immediately. Its visibility
- * is also bound to the [enabled] flag, allowing the system tray to toggle the app on and off.
+ * An undecorated, always-on-top window holding a rounded card with the text field that drives TTS
+ * playback, a status icon that doubles as the stop button, and a status line showing what is
+ * playing or why the last request failed. Where the display supports it the window is per-pixel
+ * translucent, so the card overlays other applications without fully occluding them.
  *
- * On disposal the global hotkey is unregistered and the focus listener is removed.
+ * Pressing Enter speaks the typed text: it is synthesized, then streamed to the virtual
+ * microphone while [appState] carries it as the now-playing text. The card can be dragged anywhere
+ * on screen by its padding, and right-clicking it opens the menu supplied by [contextMenu].
  *
- * @param ttsService Service used to synthesize speech.
+ * The window is shown when it is both [enabled] and not hidden by [toggleVisibility]. Whenever it
+ * gains focus the text field is focused so the user can type immediately.
+ *
+ * All members must be used on the event dispatch thread.
+ *
+ * @param scope Scope for the playback coroutines; its dispatcher must be the event dispatch thread.
+ * @param ttsProvider Supplies the service used to synthesize speech.
  * @param audioStreamService Service used to stream audio to the virtual microphone.
- * @param exitApplication Called when the user closes the window.
- * @param enabled Whether the app is currently enabled; controls window visibility.
- * @param appState Shared UI state updated with the now-playing text for the subtitle window.
+ * @param appState Shared UI state updated with the now-playing text for the subtitle page.
+ * @param contextMenu Builds the menu shown when the card is right-clicked.
+ * @param onClose Called when the user closes the window (for example with Alt+F4).
  */
-@Composable
-@Preview
-fun AppMainWindow(
-    ttsService: TTSService,
-    audioStreamService: AudioStreamService,
-    exitApplication: () -> Unit,
-    enabled: Boolean,
-    appState: AppState,
+class AppWindow(
+    private val scope: CoroutineScope,
+    private val ttsProvider: TtsProvider,
+    private val audioStreamService: AudioStreamService,
+    private val appState: AppState,
+    private val contextMenu: () -> JPopupMenu,
+    private val onClose: () -> Unit,
 ) {
-    val focusRequester = remember { FocusRequester() }
-    var isWindowVisible by remember { mutableStateOf(true) }
+    private val frame = JFrame("Botak TTS")
+    private val input = JTextField()
+    private val statusIcon = StatusIconButton(::stopTts)
+    private val statusLabel = JLabel()
+    private var playbackJob: Job? = null
+    private var hiddenByHotkey = false
 
-    LaunchedEffect(enabled) {
-        isWindowVisible = enabled
-        LOGGER.debug("${if (enabled) "Enabling" else "Disabling"} AppWindow")
-    }
-
-    Window(
-        onCloseRequest = exitApplication,
-        title = "Botak TTS",
-        transparent = true,
-        undecorated = true,
-        alwaysOnTop = true,
-        visible = isWindowVisible && enabled,
-    ) {
-        val focusManager = LocalFocusManager.current
-
-        LOGGER.debug("Composing App Window...")
-
-        DisposableEffect(Unit) {
-            registerGlobalHotkey {
-                isWindowVisible = !isWindowVisible
-                if (isWindowVisible) {
-                    SwingUtilities.invokeLater {
-                        LOGGER.debug("Requesting focus")
-                        forceFocusToWindow(window)
-                    }
-                }
-            }
-
-            val focusListener =
-                object : WindowFocusListener {
-                    override fun windowGainedFocus(e: WindowEvent) {
-                        LOGGER.debug("AppMainWindow gained focus")
-                        SwingUtilities.invokeLater {
-                            focusRequester.requestFocus()
-                        }
-                    }
-
-                    override fun windowLostFocus(e: WindowEvent) {
-                        LOGGER.debug("AppMainWindow lost focus")
-                        focusManager.clearFocus()
-                    }
-                }
-            window.addWindowFocusListener(focusListener)
-
-            onDispose {
-                unregisterGlobalHotkey()
-                window.removeWindowFocusListener(focusListener)
-            }
+    /**
+     * Whether the app is enabled. A disabled app keeps its window hidden regardless of the hotkey.
+     */
+    var enabled: Boolean = true
+        set(value) {
+            field = value
+            LOGGER.debug("${if (value) "Enabling" else "Disabling"} AppWindow")
+            updateVisibility()
         }
 
-        LaunchedEffect(Unit) {
-            val defaultWidth = 500
-            val fixedHeight = 120
-            window.minimumSize = Dimension(defaultWidth, fixedHeight)
-            window.maximumSize = Dimension(Int.MAX_VALUE, fixedHeight)
-            window.preferredSize = Dimension(defaultWidth, fixedHeight)
-            window.size = Dimension(defaultWidth, fixedHeight)
-        }
+    init {
+        val translucent =
+            GraphicsEnvironment
+                .getLocalGraphicsEnvironment()
+                .defaultScreenDevice
+                .isWindowTranslucencySupported(GraphicsDevice.WindowTranslucency.PERPIXEL_TRANSLUCENT)
 
-        AppWindow(
-            window = window,
-            ttsService = ttsService,
-            audioStreamService = audioStreamService,
-            focusRequester = focusRequester,
-            appState = appState,
+        frame.isUndecorated = true
+        frame.isAlwaysOnTop = true
+        frame.iconImages = listOf(SpeakerIcon.image(16), SpeakerIcon.image(32), SpeakerIcon.image(64))
+        frame.defaultCloseOperation = WindowConstants.DO_NOTHING_ON_CLOSE
+        if (translucent) {
+            frame.background = Color(0, 0, 0, 0)
+        }
+        frame.contentPane = buildCard(translucent)
+        // The status line must have its text before packing, or it would be laid out with no height.
+        showIdleStatus()
+        frame.pack()
+        frame.setSize(WINDOW_WIDTH, frame.height)
+        frame.setLocationRelativeTo(null)
+
+        frame.addWindowListener(
+            object : WindowAdapter() {
+                override fun windowClosing(e: WindowEvent) = onClose()
+            },
         )
-
-        LOGGER.debug("Composed App Window")
-    }
-}
-
-/**
- * The draggable text-input card shown inside the main window.
- *
- * Holds the text field where the user types text to synthesize, a speaker/stop button, and a
- * "now playing" status line. The card can be dragged anywhere on screen by holding and moving the
- * pointer over it. Pressing the IME "done" key (Enter) triggers playback via [startTTS].
- *
- * @param window The underlying [ComposeWindow], used for drag-to-move positioning.
- * @param ttsService Service used to synthesize speech.
- * @param audioStreamService Service used to stream audio to the virtual microphone.
- * @param focusRequester Requester used to focus the text field when the window gains focus.
- * @param appState Shared UI state updated with the now-playing text for the subtitle window.
- */
-@OptIn(ExperimentalFoundationApi::class)
-@Composable
-@Preview
-private fun AppWindow(
-    window: ComposeWindow,
-    ttsService: TTSService,
-    audioStreamService: AudioStreamService,
-    focusRequester: FocusRequester,
-    appState: AppState,
-) {
-    var inputText by remember { mutableStateOf("") }
-    var isLoading by remember { mutableStateOf(false) }
-    var isPlaying by remember { mutableStateOf(false) }
-    var dragPoint by remember { mutableStateOf<Point?>(null) }
-    var nowPlaying by remember { mutableStateOf("") }
-    var job by remember { mutableStateOf<Job?>(null) }
-    val scope = rememberCoroutineScope()
-
-    /**
-     * Synthesizes and plays back the current input text.
-     *
-     * No-ops if playback is already in progress or the input is blank. The input is cleared on
-     * submission and synthesis + streaming run on a background coroutine; the running job is
-     * stored so it can be cancelled by [stopTTS].
-     */
-    fun startTTS() {
-        if (isPlaying) return
-        if (inputText.isBlank()) return
-        val text = inputText
-        inputText = ""
-        job =
-            scope.launch(Dispatchers.IO) {
-                // Load
-                isPlaying = true
-                isLoading = true
-                val speech = ttsService.synthesizeSpeech(text)
-
-                // Start
-                nowPlaying = text
-                appState.updateNowPlaying(text)
-                isLoading = false
-                isPlaying = true
-                try {
-                    audioStreamService.streamToVirtualAudio(speech, ttsService.sampleRateHz.toFloat())
-                } finally {
-                    // End — runs on normal completion and on cancellation mid-stream.
-                    isPlaying = false
-                    nowPlaying = ""
-                    appState.clearNowPlaying()
+        frame.addWindowFocusListener(
+            object : WindowFocusListener {
+                override fun windowGainedFocus(e: WindowEvent) {
+                    LOGGER.debug("AppWindow gained focus")
+                    input.requestFocusInWindow()
                 }
-            }
+
+                override fun windowLostFocus(e: WindowEvent) {
+                    LOGGER.debug("AppWindow lost focus")
+                }
+            },
+        )
+    }
+
+    /** Shows the window (unless the app is disabled) and focuses the text field. */
+    fun show() {
+        hiddenByHotkey = false
+        updateVisibility()
     }
 
     /**
-     * Cancels any in-progress playback.
-     *
-     * No-ops if nothing is playing or synthesis is still loading. Otherwise the playback coroutine
-     * is cancelled and joined, and the status state is reset.
+     * Hides the window if it is showing and shows it otherwise, as driven by the global hotkey.
+     * When it becomes visible it is forced to the foreground so the user can type immediately.
      */
-    fun stopTTS() {
-        if (isPlaying && !isLoading) {
-            scope.launch(Dispatchers.IO) {
-                job?.cancelAndJoin()
-            }
-            nowPlaying = ""
-            appState.clearNowPlaying()
-            isPlaying = false
+    fun toggleVisibility() {
+        hiddenByHotkey = !hiddenByHotkey
+        updateVisibility()
+        if (frame.isVisible) {
+            LOGGER.debug("Requesting focus")
+            forceFocusToWindow(frame)
         }
     }
 
-    MaterialTheme(colors = dev.botak.client.darkColors) {
-        Column(
-            modifier =
-                Modifier
-                    .fillMaxWidth()
-                    .wrapContentHeight(),
-            horizontalAlignment = Alignment.CenterHorizontally,
-        ) {
-            // Text input section
-            Card(
-                modifier =
-                    Modifier
-                        .fillMaxWidth()
-                        .wrapContentHeight()
-                        .pointerInput(Unit) {
-                            detectDragGestures(
-                                onDragStart = {
-                                    val mouse = MouseInfo.getPointerInfo().location
-                                    dragPoint = Point(mouse.x - window.x, mouse.y - window.y)
-                                },
-                                onDragEnd = { dragPoint = null },
-                                onDragCancel = { dragPoint = null },
-                            ) { change, dragAmount ->
-                                change.consume()
-                                val mouse = MouseInfo.getPointerInfo().location
-                                dragPoint?.let { offset ->
-                                    window.setLocation(mouse.x - offset.x, mouse.y - offset.y)
-                                }
-                            }
-                        },
-                elevation = 4.dp,
-            ) {
-                Column(modifier = Modifier.wrapContentHeight().wrapContentWidth()) {
-                    Column(modifier = Modifier.fillMaxHeight().padding(16.dp)) {
-                        OutlinedTextField(
-                            value = inputText,
-                            onValueChange = { inputText = it },
-                            label = { Text("What should I say?") },
-                            modifier =
-                                Modifier.fillMaxWidth().focusRequester(focusRequester).onFocusChanged { focusState ->
-                                    LOGGER.debug("Text field focus changed ${focusState.isFocused}")
-                                },
-                            colors = TextFieldDefaults.outlinedTextFieldColors(textColor = if (isPlaying) Color.Gray else Color.White),
-                            keyboardOptions =
-                                KeyboardOptions.Default.copy(
-                                    imeAction = ImeAction.Done,
-                                ),
-                            keyboardActions =
-                                KeyboardActions(onDone = {
-                                    startTTS()
-                                }),
-                            leadingIcon = {
-                                IconButton(
-                                    onClick = {
-                                        stopTTS()
-                                    },
-                                    enabled = isPlaying && !isLoading,
-                                ) {
-                                    if (isLoading) {
-                                        CircularProgressIndicator(strokeWidth = 2.dp, modifier = Modifier.size(24.dp), color = Color.Gray)
-                                    } else {
-                                        Icon(
-                                            painter = painterResource("speaker.svg"),
-                                            contentDescription = "Speaker",
-                                            modifier = Modifier.size(24.dp),
-                                            tint = if (isPlaying) Color.Green else Color.Gray,
-                                        )
-                                    }
-                                }
-                            },
-                            singleLine = true,
-                        )
+    /** Releases the window. The instance must not be used afterwards. */
+    fun dispose() {
+        frame.dispose()
+    }
 
-                        Text(
-                            text = "Now playing: ${nowPlaying.ifBlank { "Nothing" }}",
-                            color = Color.Gray,
-                            fontSize = 12.sp,
-                            overflow = TextOverflow.MiddleEllipsis,
-                            maxLines = 1,
-                        )
+    /** Applies the combination of [enabled] and the hotkey toggle to the window. */
+    private fun updateVisibility() {
+        frame.isVisible = enabled && !hiddenByHotkey
+    }
+
+    /**
+     * Builds the rounded card with the text field and the status line.
+     *
+     * @param translucent Whether the window is per-pixel translucent. If not, the card fills the
+     *   whole window with an opaque color instead of painting rounded, see-through corners.
+     */
+    private fun buildCard(translucent: Boolean): JPanel {
+        val card =
+            object : JPanel(BorderLayout(0, 6)) {
+                override fun paintComponent(g: Graphics) {
+                    val g2 = g.create() as Graphics2D
+                    try {
+                        if (translucent) {
+                            g2.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON)
+                            g2.color = Theme.cardBackground
+                            g2.fillRoundRect(0, 0, width, height, CARD_ARC, CARD_ARC)
+                        } else {
+                            g2.color = Theme.cardBackgroundOpaque
+                            g2.fillRect(0, 0, width, height)
+                        }
+                    } finally {
+                        g2.dispose()
                     }
                 }
             }
+        card.isOpaque = !translucent
+        card.border = BorderFactory.createEmptyBorder(14, 14, 10, 14)
+
+        input.putClientProperty(FlatClientProperties.PLACEHOLDER_TEXT, "What should I say?")
+        input.putClientProperty(FlatClientProperties.TEXT_FIELD_LEADING_COMPONENT, statusIcon)
+        input.putClientProperty(FlatClientProperties.STYLE, "arc: 12; margin: 6,4,6,8")
+        input.font = input.font.deriveFont(15f)
+        input.addActionListener { startTts() }
+
+        statusLabel.font = statusLabel.font.deriveFont(12f)
+        statusLabel.border = BorderFactory.createEmptyBorder(0, 2, 0, 2)
+
+        card.add(input, BorderLayout.CENTER)
+        card.add(statusLabel, BorderLayout.SOUTH)
+
+        val mouseHandler = DragAndMenuHandler()
+        listOf(card, statusLabel).forEach {
+            it.addMouseListener(mouseHandler)
+            it.addMouseMotionListener(mouseHandler)
+        }
+        return card
+    }
+
+    /**
+     * Synthesizes and plays back the typed text.
+     *
+     * Does nothing if a request is already in progress or the input is blank. The input is cleared
+     * on submission; synthesis and streaming then run in a coroutine that [stopTts] can cancel.
+     * A failure is shown on the status line and leaves the window ready for the next request.
+     */
+    private fun startTts() {
+        if (playbackJob?.isActive == true) return
+        val text = input.text
+        if (text.isBlank()) return
+        input.text = ""
+
+        playbackJob =
+            scope.launch {
+                setBusy(StatusIconButton.State.LOADING)
+                showStatus("Synthesizing…", Theme.muted)
+                try {
+                    val ttsService = ttsProvider.get()
+                    val speech = withContext(Dispatchers.IO) { ttsService.synthesizeSpeech(text) }
+
+                    setBusy(StatusIconButton.State.PLAYING)
+                    showStatus("Now playing: $text", Theme.muted)
+                    appState.updateNowPlaying(text)
+                    audioStreamService.streamToVirtualAudio(speech, ttsService.sampleRateHz.toFloat())
+                    showIdleStatus()
+                } catch (e: CancellationException) {
+                    showIdleStatus()
+                    throw e
+                } catch (e: Exception) {
+                    LOGGER.warn("Failed to speak", e)
+                    showStatus("Couldn't speak: ${e.message ?: e.javaClass.simpleName}", Theme.error)
+                } finally {
+                    // Runs on normal completion, on failure and on cancellation mid-stream.
+                    appState.clearNowPlaying()
+                    setBusy(StatusIconButton.State.IDLE)
+                }
+            }
+    }
+
+    /**
+     * Stops the audio that is currently playing. Does nothing while idle or while speech is still
+     * being synthesized.
+     */
+    private fun stopTts() {
+        if (statusIcon.state == StatusIconButton.State.PLAYING) {
+            playbackJob?.cancel()
+        }
+    }
+
+    /** Reflects the playback [state] in the status icon and dims the input text while busy. */
+    private fun setBusy(state: StatusIconButton.State) {
+        statusIcon.state = state
+        input.foreground =
+            if (state == StatusIconButton.State.IDLE) UIManager.getColor("TextField.foreground") else Theme.muted
+    }
+
+    /** Shows the idle status line. */
+    private fun showIdleStatus() = showStatus("Now playing: Nothing", Theme.muted)
+
+    /** Shows [text] on the status line in [color]; the full text is available as a tooltip. */
+    private fun showStatus(
+        text: String,
+        color: Color,
+    ) {
+        statusLabel.text = text
+        statusLabel.foreground = color
+        statusLabel.toolTipText = text
+    }
+
+    /** Moves the window while the card is dragged and opens the context menu on right-click. */
+    private inner class DragAndMenuHandler : MouseAdapter() {
+        private var dragOffset: Point? = null
+
+        override fun mousePressed(e: MouseEvent) {
+            if (maybeShowMenu(e)) return
+            val pointer = e.locationOnScreen
+            dragOffset = Point(pointer.x - frame.x, pointer.y - frame.y)
+        }
+
+        override fun mouseDragged(e: MouseEvent) {
+            val offset = dragOffset ?: return
+            val pointer = e.locationOnScreen
+            frame.setLocation(pointer.x - offset.x, pointer.y - offset.y)
+        }
+
+        override fun mouseReleased(e: MouseEvent) {
+            dragOffset = null
+            maybeShowMenu(e)
+        }
+
+        /** Opens the context menu if [e] is the platform's popup trigger; returns whether it did. */
+        private fun maybeShowMenu(e: MouseEvent): Boolean {
+            if (!e.isPopupTrigger) return false
+            contextMenu().show(e.component, e.x, e.y)
+            return true
         }
     }
 }

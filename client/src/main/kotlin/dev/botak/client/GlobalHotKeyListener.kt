@@ -12,8 +12,8 @@ private val LOGGER = org.slf4j.LoggerFactory.getLogger("dev.botak.client.GlobalH
 /**
  * Registers a global `Ctrl+Shift+H` hotkey via JNativeHook that invokes [onToggle] when pressed.
  *
- * Silences JNativeHook's own verbose logging and logs any registration failure rather than
- * throwing. Call [unregisterGlobalHotkey] to release the native hook on shutdown.
+ * Silences JNativeHook's own verbose logging and logs any registration failure (including a
+ * native hook library that cannot be loaded on this system) rather than throwing. Call [unregisterGlobalHotkey] to release the native hook on shutdown.
  *
  * @param onToggle Callback invoked each time the hotkey is pressed.
  */
@@ -27,6 +27,8 @@ fun registerGlobalHotkey(onToggle: () -> Unit) {
         LOGGER.debug("Global hotkey registered")
     } catch (e: Exception) {
         LOGGER.error("Failed to register global hotkey listener: ${e.message}")
+    } catch (e: LinkageError) {
+        LOGGER.error("Failed to load the global hotkey native library: ${e.message}")
     }
 }
 

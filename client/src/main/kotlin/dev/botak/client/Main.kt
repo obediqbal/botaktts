@@ -18,7 +18,7 @@ private fun isRunningAsAdmin(): Boolean =
         false
     }
 
-/** Application entry point for the Compose Desktop client. Delegates to [start]. */
+/** Application entry point for the desktop client. Delegates to [start]. */
 fun main() {
     dev.botak.client.start()
 }

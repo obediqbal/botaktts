@@ -1,9 +1,7 @@
 package dev.botak.core.update
 
-import com.fasterxml.jackson.databind.DeserializationFeature
-import com.fasterxml.jackson.databind.PropertyNamingStrategies
-import com.fasterxml.jackson.module.kotlin.jacksonObjectMapper
-import com.fasterxml.jackson.module.kotlin.readValue
+import com.fasterxml.jackson.databind.JsonNode
+import com.fasterxml.jackson.databind.ObjectMapper
 import okhttp3.OkHttpClient
 import okhttp3.Request
 
@@ -25,24 +23,10 @@ class GitHubReleaseClient(
     private val owner: String = "obediqbal",
     private val repo: String = "botaktts",
 ) {
-    /** Jackson view of the release JSON; only fields the updater needs are mapped. */
-    private data class ReleaseDto(
-        val tagName: String? = null,
-        val body: String? = null,
-        val htmlUrl: String? = null,
-        val assets: List<AssetDto> = emptyList(),
-    )
+    private val mapper = ObjectMapper()
 
-    /** Jackson view of a single release asset. */
-    private data class AssetDto(
-        val name: String? = null,
-        val browserDownloadUrl: String? = null,
-    )
-
-    private val mapper =
-        jacksonObjectMapper()
-            .setPropertyNamingStrategy(PropertyNamingStrategies.SNAKE_CASE)
-            .configure(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES, false)
+    /** Returns the string at [field], or `null` when it is absent, JSON `null`, or not a string. */
+    private fun JsonNode.textOrNull(field: String): String? = path(field).takeIf { it.isTextual }?.asText()
 
     /**
      * Fetches and parses the latest release.
@@ -65,25 +49,26 @@ class GitHubReleaseClient(
                 throw RuntimeException("GitHub API returned HTTP ${response.code}")
             }
             val body = response.body?.string() ?: throw RuntimeException("Empty response body")
-            val dto = mapper.readValue<ReleaseDto>(body)
+            val release = mapper.readTree(body)
 
-            val tag = dto.tagName ?: throw RuntimeException("Release is missing tag_name")
+            val tag = release.textOrNull("tag_name") ?: throw RuntimeException("Release is missing tag_name")
             val version =
                 SemVer.parseOrNull(tag)
                     ?: throw RuntimeException("Unparseable release tag: '$tag'")
 
             val setupUrl =
-                dto.assets
-                    .firstOrNull { it.name?.endsWith("-Setup.exe") == true }
-                    ?.browserDownloadUrl
+                release
+                    .path("assets")
+                    .firstOrNull { it.textOrNull("name")?.endsWith("-Setup.exe") == true }
+                    ?.textOrNull("browser_download_url")
 
             val htmlUrl =
-                dto.htmlUrl
+                release.textOrNull("html_url")
                     ?: throw IllegalStateException("Release missing html_url (needed for fallback 'Open release page' action)")
 
             return ReleaseInfo(
                 version = version,
-                changelog = dto.body ?: "",
+                changelog = release.textOrNull("body") ?: "",
                 setupAssetUrl = setupUrl,
                 htmlUrl = htmlUrl,
             )

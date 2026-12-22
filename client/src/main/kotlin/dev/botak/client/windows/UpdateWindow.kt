@@ -1,24 +1,31 @@
 package dev.botak.client.windows
 
-import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.heightIn
-import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.verticalScroll
-import androidx.compose.material.Button
-import androidx.compose.material.CircularProgressIndicator
-import androidx.compose.material.LinearProgressIndicator
-import androidx.compose.material.MaterialTheme
-import androidx.compose.material.Text
-import androidx.compose.material.TextButton
-import androidx.compose.runtime.Composable
-import androidx.compose.ui.Modifier
-import androidx.compose.ui.unit.dp
-import androidx.compose.ui.window.Window
+import com.formdev.flatlaf.FlatClientProperties
+import dev.botak.client.SpeakerIcon
+import java.awt.Component
+import java.awt.Dimension
+import java.awt.FlowLayout
+import java.awt.event.WindowAdapter
+import java.awt.event.WindowEvent
+import javax.swing.BorderFactory
+import javax.swing.Box
+import javax.swing.BoxLayout
+import javax.swing.JButton
+import javax.swing.JComponent
+import javax.swing.JDialog
+import javax.swing.JLabel
+import javax.swing.JPanel
+import javax.swing.JProgressBar
+import javax.swing.JScrollPane
+import javax.swing.JTextArea
+import javax.swing.WindowConstants
+import kotlin.math.roundToInt
+
+/** Width of the update dialog content in pixels. */
+private const val DIALOG_WIDTH = 420
+
+/** Maximum height of the scrollable changelog in pixels. */
+private const val CHANGELOG_MAX_HEIGHT = 240
 
 /** UI state for the update dialog. */
 sealed interface UpdateUiState {
@@ -65,107 +72,196 @@ sealed interface UpdateUiState {
      * The check or download failed.
      *
      * @property message A friendly, non-technical summary.
+     * @property title Heading shown above [message]. Defaults to `"Couldn't check for updates"`.
      */
     data class Error(
         val message: String,
+        val title: String = "Couldn't check for updates",
     ) : UpdateUiState
 }
 
 /**
- * Renders the update dialog for the current [state]. Shows nothing when [state] is
- * [UpdateUiState.Hidden].
+ * The update dialog. Shows the content for the state passed to [render] and is hidden while the
+ * state is [UpdateUiState.Hidden].
  *
- * @param state The current UI state.
+ * All members must be used on the event dispatch thread.
+ *
  * @param onClose Called when the user dismisses the dialog.
  * @param onUpdate Called with the installer URL when the user chooses to update.
  * @param onOpenReleasePage Called with the release page URL when no installer asset is available.
  */
-@Composable
-fun UpdateWindow(
-    state: UpdateUiState,
-    onClose: () -> Unit,
-    onUpdate: (setupAssetUrl: String) -> Unit,
-    onOpenReleasePage: (htmlUrl: String) -> Unit,
+class UpdateWindow(
+    private val onClose: () -> Unit,
+    private val onUpdate: (setupAssetUrl: String) -> Unit,
+    private val onOpenReleasePage: (htmlUrl: String) -> Unit,
 ) {
-    if (state is UpdateUiState.Hidden) return
+    private val dialog = JDialog(null as java.awt.Frame?, "BotakTTS Updates")
 
-    Window(
-        onCloseRequest = onClose,
-        title = "BotakTTS Updates",
-        resizable = false,
-    ) {
-        MaterialTheme {
-            Column(
-                modifier =
-                    Modifier
-                        .fillMaxSize()
-                        .padding(16.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp),
-            ) {
-                when (state) {
-                    is UpdateUiState.Hidden -> Unit
+    /** The download progress bar while the dialog shows [UpdateUiState.Downloading]. */
+    private var progressBar: JProgressBar? = null
 
-                    is UpdateUiState.Checking -> {
-                        Text("Checking for updates…", style = MaterialTheme.typography.h6)
-                        CircularProgressIndicator()
-                    }
+    init {
+        dialog.defaultCloseOperation = WindowConstants.DO_NOTHING_ON_CLOSE
+        dialog.setIconImages(listOf(SpeakerIcon.image(16), SpeakerIcon.image(32)))
+        dialog.isResizable = false
+        dialog.addWindowListener(
+            object : WindowAdapter() {
+                override fun windowClosing(e: WindowEvent) = onClose()
+            },
+        )
+    }
 
-                    is UpdateUiState.UpToDate -> {
-                        Text("You're up to date", style = MaterialTheme.typography.h6)
-                        Text("You're on the latest version (v${state.version}).")
-                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
-                            Button(onClick = onClose) { Text("Close") }
-                        }
-                    }
+    /**
+     * Shows the dialog content for [state], or hides the dialog for [UpdateUiState.Hidden].
+     *
+     * Consecutive [UpdateUiState.Downloading] states only move the progress bar, so frequent
+     * progress updates do not rebuild the dialog.
+     *
+     * @param state The state to show.
+     */
+    fun render(state: UpdateUiState) {
+        if (state is UpdateUiState.Hidden) {
+            progressBar = null
+            dialog.isVisible = false
+            return
+        }
+        val bar = progressBar
+        if (state is UpdateUiState.Downloading && bar != null) {
+            applyProgress(bar, state.progress)
+            return
+        }
+        progressBar = null
 
-                    is UpdateUiState.Available -> {
-                        Text("Update available", style = MaterialTheme.typography.h6)
-                        Text("v${state.latest} is available.")
-                        if (state.changelog.isNotBlank()) {
-                            Text(
-                                state.changelog,
-                                modifier =
-                                    Modifier
-                                        .fillMaxWidth()
-                                        .heightIn(max = 240.dp)
-                                        .verticalScroll(rememberScrollState()),
-                            )
-                        }
-                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
-                            TextButton(onClick = onClose) { Text("Later") }
-                            if (state.setupAssetUrl != null) {
-                                Button(onClick = { onUpdate(state.setupAssetUrl) }) {
-                                    Text("Update & Restart")
-                                }
-                            } else {
-                                Button(onClick = { onOpenReleasePage(state.htmlUrl) }) {
-                                    Text("Open release page")
-                                }
-                            }
-                        }
-                    }
+        val content = JPanel()
+        content.layout = BoxLayout(content, BoxLayout.Y_AXIS)
+        content.border = BorderFactory.createEmptyBorder(16, 16, 16, 16)
 
-                    is UpdateUiState.Downloading -> {
-                        Text("Downloading update…", style = MaterialTheme.typography.h6)
-                        if (state.progress != null) {
-                            LinearProgressIndicator(
-                                progress = state.progress,
-                                modifier = Modifier.fillMaxWidth(),
-                            )
-                        } else {
-                            LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
-                        }
-                    }
+        when (state) {
+            is UpdateUiState.Hidden -> Unit
 
-                    is UpdateUiState.Error -> {
-                        Text("Couldn't check for updates", style = MaterialTheme.typography.h6)
-                        Text(state.message)
-                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
-                            Button(onClick = onClose) { Text("Close") }
-                        }
-                    }
+            is UpdateUiState.Checking -> {
+                content.add(heading("Checking for updates…"))
+                content.add(Box.createVerticalStrut(12))
+                content.add(leftAligned(JProgressBar().apply { isIndeterminate = true }))
+            }
+
+            is UpdateUiState.UpToDate -> {
+                content.add(heading("You're up to date"))
+                content.add(Box.createVerticalStrut(12))
+                content.add(leftAligned(JLabel("You're on the latest version (v${state.version}).")))
+                content.add(Box.createVerticalStrut(12))
+                content.add(buttons(button("Close", onClose)))
+            }
+
+            is UpdateUiState.Available -> {
+                content.add(heading("Update available"))
+                content.add(Box.createVerticalStrut(12))
+                content.add(leftAligned(JLabel("v${state.latest} is available.")))
+                if (state.changelog.isNotBlank()) {
+                    content.add(Box.createVerticalStrut(12))
+                    content.add(leftAligned(changelog(state.changelog)))
                 }
+                content.add(Box.createVerticalStrut(12))
+                val action =
+                    if (state.setupAssetUrl != null) {
+                        button("Update & Restart") { onUpdate(state.setupAssetUrl) }
+                    } else {
+                        button("Open release page") { onOpenReleasePage(state.htmlUrl) }
+                    }
+                content.add(buttons(button("Later", onClose), action))
+                dialog.rootPane.defaultButton = action
+            }
+
+            is UpdateUiState.Downloading -> {
+                content.add(heading("Downloading update…"))
+                content.add(Box.createVerticalStrut(12))
+                val newBar = JProgressBar(0, 100)
+                applyProgress(newBar, state.progress)
+                progressBar = newBar
+                content.add(leftAligned(newBar))
+            }
+
+            is UpdateUiState.Error -> {
+                content.add(heading(state.title))
+                content.add(Box.createVerticalStrut(12))
+                content.add(leftAligned(JLabel(state.message)))
+                content.add(Box.createVerticalStrut(12))
+                content.add(buttons(button("Close", onClose)))
             }
         }
+
+        content.preferredSize = Dimension(DIALOG_WIDTH, content.preferredSize.height)
+        val wasVisible = dialog.isVisible
+        dialog.contentPane = content
+        dialog.pack()
+        if (!wasVisible) {
+            dialog.setLocationRelativeTo(null)
+            dialog.isVisible = true
+        }
+        dialog.toFront()
+    }
+
+    /** Releases the dialog. The instance must not be used afterwards. */
+    fun dispose() {
+        dialog.dispose()
+    }
+
+    /**
+     * Shows [progress] on [bar].
+     *
+     * @param progress Fraction in `0.0..1.0`, or `null` to show an indeterminate bar.
+     */
+    private fun applyProgress(
+        bar: JProgressBar,
+        progress: Float?,
+    ) {
+        bar.isIndeterminate = progress == null
+        if (progress != null) {
+            bar.value = (progress.coerceIn(0f, 1f) * 100).roundToInt()
+        }
+    }
+
+    /** Creates the dialog heading. */
+    private fun heading(text: String): JComponent =
+        leftAligned(
+            JLabel(text).apply {
+                putClientProperty(FlatClientProperties.STYLE_CLASS, "h3")
+            },
+        )
+
+    /** Creates a button labelled [text] that invokes [action]. */
+    private fun button(
+        text: String,
+        action: () -> Unit,
+    ): JButton = JButton(text).apply { addActionListener { action() } }
+
+    /** Lays [buttons] out in a row aligned to the trailing edge. */
+    private fun buttons(vararg buttons: JButton): JComponent =
+        leftAligned(
+            JPanel(FlowLayout(FlowLayout.TRAILING, 8, 0)).apply {
+                buttons.forEach { add(it) }
+            },
+        )
+
+    /** Creates a read-only, wrapping, scrollable view of the release notes. */
+    private fun changelog(text: String): JComponent {
+        val area = JTextArea(text)
+        area.isEditable = false
+        area.lineWrap = true
+        area.wrapStyleWord = true
+        area.caretPosition = 0
+        // Size the text to the dialog width first so its preferred height reflects the wrapping.
+        area.setSize(DIALOG_WIDTH - 24, Short.MAX_VALUE.toInt())
+        val scrollPane = JScrollPane(area)
+        val height = minOf(area.preferredSize.height + 8, CHANGELOG_MAX_HEIGHT)
+        scrollPane.preferredSize = Dimension(DIALOG_WIDTH, height)
+        scrollPane.maximumSize = Dimension(Int.MAX_VALUE, height)
+        return scrollPane
+    }
+
+    /** Aligns [component] to the left edge of the vertical box and returns it. */
+    private fun <T : JComponent> leftAligned(component: T): T {
+        component.alignmentX = Component.LEFT_ALIGNMENT
+        return component
     }
 }

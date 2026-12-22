@@ -1,6 +1,7 @@
 package dev.botak.core.services
 
-import com.fasterxml.jackson.module.kotlin.jacksonObjectMapper
+import com.fasterxml.jackson.databind.JsonNode
+import com.fasterxml.jackson.databind.ObjectMapper
 import com.typesafe.config.ConfigFactory
 import org.slf4j.LoggerFactory
 import java.io.File
@@ -22,7 +23,7 @@ import java.nio.file.Paths
  */
 object ConfigService {
     private val LOGGER by lazy { LoggerFactory.getLogger(ConfigService::class.java) }
-    private val objectMapper = jacksonObjectMapper()
+    private val objectMapper = ObjectMapper()
 
     // App data directory management
     private val appDataDir: String by lazy {
@@ -65,11 +66,8 @@ object ConfigService {
      * @property pitch Voice pitch adjustment, in the range `-20.0..20.0`.
      * @property speed Speaking rate multiplier, in the range `0.25..4.0`.
      * @property volume Linear volume gain applied during playback, in the range `0.0..2.0`.
-     * @property subtitleWindowEnabled Whether the OBS subtitle window is shown. Defaults to `false`.
-     * @property subtitleWindowX Saved subtitle window x position in screen pixels, or `null` to use the default position.
-     * @property subtitleWindowY Saved subtitle window y position in screen pixels, or `null` to use the default position.
-     * @property subtitleWindowWidth Saved subtitle window width in pixels. Defaults to `600`; clamped to `>= 200` on restore.
-     * @property subtitleWindowHeight Saved subtitle window height in pixels. Defaults to `200`; clamped to `>= 60` on restore.
+     * @property subtitlesEnabled Whether the local subtitle page for OBS browser sources is served.
+     *   Defaults to `false`.
      */
     data class UserSettings(
         var languageCode: String,
@@ -77,11 +75,7 @@ object ConfigService {
         var pitch: Double,
         var speed: Double,
         var volume: Float,
-        var subtitleWindowEnabled: Boolean = false,
-        var subtitleWindowX: Int? = null,
-        var subtitleWindowY: Int? = null,
-        var subtitleWindowWidth: Int = 600,
-        var subtitleWindowHeight: Int = 200,
+        var subtitlesEnabled: Boolean = false,
     )
 
     /**
@@ -95,7 +89,7 @@ object ConfigService {
     internal fun loadUserSettings(): UserSettings =
         try {
             if (settingsFile.exists()) {
-                val settings = objectMapper.readValue(settingsFile, UserSettings::class.java)
+                val settings = parseUserSettings(objectMapper.readTree(settingsFile))
                 LOGGER.info("Loaded user settings from ${settingsFile.absolutePath}")
                 settings
             } else {
@@ -120,6 +114,51 @@ object ConfigService {
                 volume = getDouble("defaults.volume").toFloat(),
             )
         }
+
+    /**
+     * Builds [UserSettings] from the parsed settings JSON.
+     *
+     * `languageCode`, `voiceName`, `pitch`, `speed` and `volume` are required. `subtitlesEnabled`
+     * is optional: when absent it falls back to the legacy `subtitleWindowEnabled` flag written by
+     * versions that showed subtitles in a window, and then to `false`. Unknown fields (including
+     * the legacy subtitle window bounds) are ignored.
+     *
+     * @param root The root node of the settings JSON.
+     * @return the settings described by [root].
+     * @throws IllegalArgumentException if a required field is missing or a field has the wrong type.
+     */
+    private fun parseUserSettings(root: JsonNode): UserSettings {
+        fun optional(name: String): JsonNode? = root.get(name)?.takeUnless { it.isNull }
+
+        fun required(name: String): JsonNode = requireNotNull(optional(name)) { "Settings are missing '$name'" }
+
+        fun JsonNode.string(name: String): String {
+            require(isTextual) { "Settings field '$name' must be a string" }
+            return asText()
+        }
+
+        fun JsonNode.number(name: String): Double {
+            require(isNumber) { "Settings field '$name' must be a number" }
+            return asDouble()
+        }
+
+        fun JsonNode.boolean(name: String): Boolean {
+            require(isBoolean) { "Settings field '$name' must be a boolean" }
+            return asBoolean()
+        }
+
+        return UserSettings(
+            languageCode = required("languageCode").string("languageCode"),
+            voiceName = required("voiceName").string("voiceName"),
+            pitch = required("pitch").number("pitch"),
+            speed = required("speed").number("speed"),
+            volume = required("volume").number("volume").toFloat(),
+            subtitlesEnabled =
+                optional("subtitlesEnabled")?.boolean("subtitlesEnabled")
+                    ?: optional("subtitleWindowEnabled")?.boolean("subtitleWindowEnabled")
+                    ?: false,
+        )
+    }
 
     /**
      * Persists the current [userSettings] to the settings file as pretty-printed JSON.

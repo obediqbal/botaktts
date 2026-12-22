@@ -1,6 +1,6 @@
 package dev.botak.core.services
 
-import com.fasterxml.jackson.module.kotlin.jacksonObjectMapper
+import com.fasterxml.jackson.databind.ObjectMapper
 import java.io.File
 import java.nio.file.Files
 import java.nio.file.Path
@@ -41,7 +41,7 @@ class ConfigServiceTest {
     private lateinit var originalSettingsFile: File
 
     /** Shared mapper used to validate JSON written to disk. */
-    private val objectMapper = jacksonObjectMapper()
+    private val objectMapper = ObjectMapper()
 
     /**
      * Saves the production [ConfigService.settingsFile] reference, creates a fresh temporary
@@ -261,12 +261,8 @@ class ConfigServiceTest {
         ConfigService.userSettings.speed = expected.speed
         ConfigService.userSettings.volume = expected.volume
 
-        // reset subtitle fields so the round-trip equality holds regardless of prior singleton state
-        ConfigService.userSettings.subtitleWindowEnabled = false
-        ConfigService.userSettings.subtitleWindowX = null
-        ConfigService.userSettings.subtitleWindowY = null
-        ConfigService.userSettings.subtitleWindowWidth = 600
-        ConfigService.userSettings.subtitleWindowHeight = 200
+        // reset the subtitle flag so the round-trip equality holds regardless of prior singleton state
+        ConfigService.userSettings.subtitlesEnabled = false
 
         ConfigService.saveUserSettings()
 
@@ -363,67 +359,61 @@ class ConfigServiceTest {
     }
 
     // ------------------------------------------------------------------
-    // Subtitle window settings
+    // Subtitle settings
     // ------------------------------------------------------------------
 
-    /** The subtitle window fields default to false / null / 600 / 200 when the file is missing. */
+    /** Subtitles are disabled by default when the settings file is missing. */
     @Test
-    fun `loadUserSettings defaults subtitle fields when file is missing`() {
+    fun `loadUserSettings defaults subtitlesEnabled to false when file is missing`() {
         // beforeTest already points settingsFile at a non-existent temp file
-        val loaded = ConfigService.loadUserSettings()
-        assertEquals(false, loaded.subtitleWindowEnabled)
-        assertEquals(null, loaded.subtitleWindowX)
-        assertEquals(null, loaded.subtitleWindowY)
-        assertEquals(600, loaded.subtitleWindowWidth)
-        assertEquals(200, loaded.subtitleWindowHeight)
+        assertEquals(false, ConfigService.loadUserSettings().subtitlesEnabled)
     }
 
-    /** Subtitle bounds (enabled flag, position, size) survive a save/load round-trip. */
+    /** The subtitles flag survives a save/load round-trip. */
     @Test
-    fun `subtitle bounds round-trip through save and load`() {
-        ConfigService.userSettings.apply {
-            subtitleWindowEnabled = true
-            subtitleWindowX = 100
-            subtitleWindowY = 200
-            subtitleWindowWidth = 800
-            subtitleWindowHeight = 250
-        }
+    fun `subtitlesEnabled round-trips through save and load`() {
+        ConfigService.userSettings.subtitlesEnabled = true
         ConfigService.saveUserSettings()
 
-        val reloaded = ConfigService.loadUserSettings()
-        assertEquals(true, reloaded.subtitleWindowEnabled)
-        assertEquals(100, reloaded.subtitleWindowX)
-        assertEquals(200, reloaded.subtitleWindowY)
-        assertEquals(800, reloaded.subtitleWindowWidth)
-        assertEquals(250, reloaded.subtitleWindowHeight)
+        assertEquals(true, ConfigService.loadUserSettings().subtitlesEnabled)
     }
 
-    /** A null subtitle position persists as null through save/load. */
-    @Test
-    fun `null subtitle position persists as null`() {
-        ConfigService.userSettings.apply {
-            subtitleWindowEnabled = true
-            subtitleWindowX = null
-            subtitleWindowY = null
-        }
-        ConfigService.saveUserSettings()
-
-        val reloaded = ConfigService.loadUserSettings()
-        assertEquals(null, reloaded.subtitleWindowX)
-        assertEquals(null, reloaded.subtitleWindowY)
-    }
-
-    /** A settings JSON written by an older app version (no subtitle fields) deserializes with the Kotlin defaults. */
+    /** A settings JSON without any subtitle field deserializes with subtitles disabled. */
     @Test
     fun `settings json missing subtitle fields deserializes with defaults`() {
         ConfigService.settingsFile.writeText(
             """{"languageCode":"en-US","voiceName":"en-US-Wavenet-D","pitch":0.0,"speed":1.0,"volume":1.0}""",
         )
+        assertEquals(false, ConfigService.loadUserSettings().subtitlesEnabled)
+    }
+
+    /**
+     * A settings JSON written by a version that showed subtitles in a window keeps its on/off
+     * choice through the legacy `subtitleWindowEnabled` flag, and its window bounds are ignored.
+     */
+    @Test
+    fun `legacy subtitle window settings carry over the enabled flag`() {
+        ConfigService.settingsFile.writeText(
+            """
+            {"languageCode":"en-US","voiceName":"en-US-Wavenet-D","pitch":0.0,"speed":1.0,"volume":1.0,
+             "subtitleWindowEnabled":true,"subtitleWindowX":100,"subtitleWindowY":null,
+             "subtitleWindowWidth":800,"subtitleWindowHeight":250}
+            """.trimIndent(),
+        )
         val loaded = ConfigService.loadUserSettings()
-        assertEquals(false, loaded.subtitleWindowEnabled)
-        assertEquals(null, loaded.subtitleWindowX)
-        assertEquals(null, loaded.subtitleWindowY)
-        assertEquals(600, loaded.subtitleWindowWidth)
-        assertEquals(200, loaded.subtitleWindowHeight)
+        assertEquals(true, loaded.subtitlesEnabled)
+        assertEquals("en-US-Wavenet-D", loaded.voiceName)
+    }
+
+    /** The new `subtitlesEnabled` flag wins over the legacy one when both are present. */
+    @Test
+    fun `subtitlesEnabled takes precedence over the legacy flag`() {
+        ConfigService.settingsFile.writeText(
+            """
+            {"languageCode":"en-US","voiceName":"en-US-Wavenet-D","pitch":0.0,"speed":1.0,"volume":1.0,
+             "subtitlesEnabled":false,"subtitleWindowEnabled":true}
+            """.trimIndent(),
+        )
+        assertEquals(false, ConfigService.loadUserSettings().subtitlesEnabled)
     }
 }
