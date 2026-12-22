@@ -219,7 +219,13 @@ class AudioStreamService {
         requestedRate: Float,
         requestedChannels: Int,
     ): List<AudioFormat> {
-        val rates = (listOf(requestedRate) + listOf(24000f, 44100f, 48000f, 16000f)).distinct()
+        val fallbackRates =
+            if (requestedRate == 22050f || requestedRate == 11025f) {
+                listOf(44100f, 48000f, 24000f, 16000f)
+            } else {
+                listOf(24000f, 48000f, 44100f, 16000f)
+            }
+        val rates = (listOf(requestedRate) + fallbackRates).distinct()
         val channelOptions =
             if (requestedChannels == 1) listOf(1, 2) else listOf(requestedChannels)
         return channelOptions.flatMap { ch ->

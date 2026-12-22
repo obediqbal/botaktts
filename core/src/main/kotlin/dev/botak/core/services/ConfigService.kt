@@ -133,8 +133,10 @@ object ConfigService {
      *
      * `languageCode`, `voiceName`, `pitch`, `speed` and `volume` are required. `subtitlesEnabled`
      * is optional: when absent it falls back to the legacy `subtitleWindowEnabled` flag written by
-     * versions that showed subtitles in a window, and then to `false`. Unknown fields (including
-     * the legacy subtitle window bounds) are ignored.
+     * versions that showed subtitles in a window, and then to `false`. `backend` is optional and
+     * defaults to [TtsBackendId.GOOGLE] when absent or unrecognized. `backendVoices` is optional
+     * and must be a JSON object when present; entries missing textual `languageCode` or `voiceName`
+     * fields are skipped. Unknown fields (including the legacy subtitle window bounds) are ignored.
      *
      * @param root The root node of the settings JSON.
      * @return the settings described by [root].

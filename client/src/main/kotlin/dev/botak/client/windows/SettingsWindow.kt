@@ -15,6 +15,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.runInterruptible
 import kotlinx.coroutines.withContext
 import org.slf4j.LoggerFactory
 import java.awt.BorderLayout
@@ -161,6 +162,7 @@ class SettingsWindow(
     private var populating = false
     private var loadJob: Job? = null
     private var piperJob: Job? = null
+    private var installedKeysJob: Job? = null
     private var piperCatalog: List<PiperVoiceInfo> = emptyList()
     private var installedPiperKeys: Set<String> = emptySet()
 
@@ -229,6 +231,7 @@ class SettingsWindow(
 
     /** Releases the window. The instance must not be used afterwards. */
     fun dispose() {
+        installedKeysJob?.cancel()
         piperJob?.cancel()
         loadJob?.cancel()
         frame.dispose()
@@ -463,7 +466,7 @@ class SettingsWindow(
         val showPiper = backendId == TtsBackendId.PIPER
         if (showPiper) {
             refreshPiperRuntimeStatus()
-            refreshInstalledPiperKeys()
+            refreshInstalledPiperKeysAsync()
         }
         piperPanel.isVisible = showPiper
         resizeFrame()
@@ -577,9 +580,24 @@ class SettingsWindow(
         piperRuntimeButton.text = if (installed) "Update runtime" else "Install runtime"
     }
 
-    /** Refreshes the set of locally installed Piper voice keys and updates buttons. */
-    private fun refreshInstalledPiperKeys() {
-        installedPiperKeys = piperManager.listInstalledVoices().map { it.key }.toSet()
+    /** Refreshes the set of locally installed Piper voice keys on [Dispatchers.IO]. */
+    private fun refreshInstalledPiperKeysAsync() {
+        installedKeysJob?.cancel()
+        installedKeysJob =
+            scope.launch {
+                val keys =
+                    withContext(Dispatchers.IO) {
+                        piperManager.listInstalledVoices().map { it.key }.toSet()
+                    }
+                installedPiperKeys = keys
+                piperCatalogBox.repaint()
+                updatePiperVoiceButtons(busy = piperJob?.isActive == true)
+            }
+    }
+
+    /** Refreshes the set of locally installed Piper voice keys off the EDT and updates buttons. */
+    private suspend fun refreshInstalledPiperKeys() {
+        installedPiperKeys = withContext(Dispatchers.IO) { piperManager.listInstalledVoices().map { it.key }.toSet() }
         piperCatalogBox.repaint()
         updatePiperVoiceButtons(busy = piperJob?.isActive == true)
     }
@@ -596,9 +614,12 @@ class SettingsWindow(
                     piperCatalog = catalog
                     val languages =
                         listOf(ALL_LANGUAGES) + catalog.map { it.languageCode }.distinct().sortedBy { displayName(it) }
+                    val preferredLanguage =
+                        ConfigService.userSettings.backendVoices[TtsBackendId.PIPER.name]?.languageCode
+                            ?: ConfigService.userSettings.languageCode
                     val preferredFilter =
-                        if (languages.contains(ConfigService.userSettings.languageCode)) {
-                            ConfigService.userSettings.languageCode
+                        if (languages.contains(preferredLanguage)) {
+                            preferredLanguage
                         } else {
                             ALL_LANGUAGES
                         }
@@ -654,13 +675,16 @@ class SettingsWindow(
         if (piperJob?.isActive == true) return
         piperJob =
             scope.launch {
+                var finished = false
                 setPiperBusy(true, indeterminate = true, message = "Installing Piper runtime…")
                 try {
                     piperManager.installRuntime { status ->
                         javax.swing.SwingUtilities.invokeLater {
-                            piperProgressBar.isIndeterminate = true
-                            piperProgressBar.string = "Working…"
-                            setPiperHint(status, Theme.muted)
+                            if (!finished) {
+                                piperProgressBar.isIndeterminate = true
+                                piperProgressBar.string = "Working…"
+                                setPiperHint(status, Theme.muted)
+                            }
                         }
                     }
                     refreshPiperRuntimeStatus()
@@ -671,6 +695,7 @@ class SettingsWindow(
                     LOGGER.warn("Failed to install Piper runtime", e)
                     setPiperHint("Runtime install failed: ${e.message ?: e.javaClass.simpleName}", Theme.error)
                 } finally {
+                    finished = true
                     setPiperBusy(false)
                 }
             }
@@ -682,11 +707,14 @@ class SettingsWindow(
         if (piperJob?.isActive == true) return
         piperJob =
             scope.launch {
+                var finished = false
                 setPiperBusy(true, indeterminate = selected.sizeBytes <= 0L, message = "Downloading ${selected.key}…")
                 try {
                     piperManager.downloadVoice(selected) { downloaded, total ->
                         javax.swing.SwingUtilities.invokeLater {
-                            updatePiperProgress(downloaded, total, "Downloading ${selected.key}…")
+                            if (!finished) {
+                                updatePiperProgress(downloaded, total, "Downloading ${selected.key}…")
+                            }
                         }
                     }
                     refreshInstalledPiperKeys()
@@ -698,6 +726,7 @@ class SettingsWindow(
                     LOGGER.warn("Failed to download Piper voice ${selected.key}", e)
                     setPiperHint("Download failed: ${e.message ?: e.javaClass.simpleName}", Theme.error)
                 } finally {
+                    finished = true
                     setPiperBusy(false)
                 }
             }
@@ -709,16 +738,19 @@ class SettingsWindow(
         if (piperJob?.isActive == true) return
         piperJob =
             scope.launch {
+                setPiperBusy(true, indeterminate = true, message = "Deleting ${selected.key}…")
                 try {
                     withContext(Dispatchers.IO) { piperManager.deleteVoice(selected.key) }
                     refreshInstalledPiperKeys()
                     reloadActivePiperService(selectVoiceKey = null, languageCode = null)
                     setPiperHint("Deleted ${selected.key}.", Theme.muted)
+                } catch (e: CancellationException) {
+                    throw e
                 } catch (e: Exception) {
                     LOGGER.warn("Failed to delete Piper voice ${selected.key}", e)
                     setPiperHint("Delete failed: ${e.message ?: e.javaClass.simpleName}", Theme.error)
                 } finally {
-                    updatePiperVoiceButtons(busy = false)
+                    setPiperBusy(false)
                 }
             }
     }
@@ -829,7 +861,11 @@ class SettingsWindow(
                 if (ttsService == null && loadJob?.isActive != true) {
                     loadVoices()
                 }
-                val audio = withContext(Dispatchers.IO) { service.synthesize(text) }
+                if (service.voiceName.isBlank()) {
+                    showError("Select or download a voice before playing a preview.")
+                    return@launch
+                }
+                val audio = runInterruptible(Dispatchers.IO) { service.synthesize(text) }
                 previewButton.text = "Playing…"
                 audioStreamService.streamToSpeakers(audio.pcmBytes, audio.sampleRateHz.toFloat())
                 clearStatus()

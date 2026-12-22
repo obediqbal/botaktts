@@ -331,8 +331,8 @@ class AudioStreamServiceTest {
         val candidates = service.candidateFormats(22050f, 1)
         assertEquals(22050f, candidates.first().sampleRate)
         assertEquals(1, candidates.first().channels)
-        assertEquals(listOf(22050f, 24000f, 44100f, 48000f, 16000f), candidates.filter { it.channels == 1 }.map { it.sampleRate })
-        assertEquals(listOf(22050f, 24000f, 44100f, 48000f, 16000f), candidates.filter { it.channels == 2 }.map { it.sampleRate })
+        assertEquals(listOf(22050f, 44100f, 48000f, 24000f, 16000f), candidates.filter { it.channels == 1 }.map { it.sampleRate })
+        assertEquals(listOf(22050f, 44100f, 48000f, 24000f, 16000f), candidates.filter { it.channels == 2 }.map { it.sampleRate })
     }
 
     @Test

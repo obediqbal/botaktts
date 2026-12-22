@@ -111,10 +111,12 @@ class TTSService(
         get() = backend.supportsPitch
 
     /** The BCP-47 language code of the currently selected voice, or empty if none is available. */
+    @Volatile
     var languageCode: String = ""
         private set
 
     /** The name of the currently selected voice, or empty if none is available. */
+    @Volatile
     var voiceName: String = ""
         private set
 
@@ -148,19 +150,27 @@ class TTSService(
     var sampleRateHz: Int = DEFAULT_SAMPLE_RATE
         private set
 
+    private val voicesLock = Any()
+
+    @Volatile
     private var allVoicesCache: List<Voice>? = null
 
     /**
      * Returns every voice supported by the backend, fetching and caching the list on first access.
      */
     private fun getAllVoices(): List<Voice> {
-        if (allVoicesCache == null) {
-            LOGGER.debug("Fetching all voices from ${backend.id}...")
-            allVoicesCache = backend.listVoices()
-        } else {
+        allVoicesCache?.let { cached ->
             LOGGER.debug("Using cached all voices for ${backend.id}")
+            return cached
         }
-        return allVoicesCache!!
+        return synchronized(voicesLock) {
+            allVoicesCache?.let { cached ->
+                LOGGER.debug("Using cached all voices for ${backend.id}")
+                return@synchronized cached
+            }
+            LOGGER.debug("Fetching all voices from ${backend.id}...")
+            backend.listVoices().also { allVoicesCache = it }
+        }
     }
 
     init {
@@ -171,7 +181,7 @@ class TTSService(
                 } else {
                     null
                 }
-        reconcileSelection(getAllVoices(), preferred)
+        reconcileSelection(getAllVoices(), preferred, onlyPersistIfChanged = true)
     }
 
     /**
@@ -179,14 +189,19 @@ class TTSService(
      * voice if it still exists or falling back to the first available voice.
      */
     fun refreshVoices() {
-        allVoicesCache = null
+        val voices =
+            synchronized(voicesLock) {
+                allVoicesCache = null
+                LOGGER.debug("Fetching all voices from ${backend.id}...")
+                backend.listVoices().also { allVoicesCache = it }
+            }
         val current =
             if (languageCode.isNotBlank() && voiceName.isNotBlank()) {
                 VoiceSelection(languageCode, voiceName)
             } else {
                 USER_SETTINGS.backendVoices[backend.id.name]
             }
-        reconcileSelection(getAllVoices(), current)
+        reconcileSelection(voices, current, onlyPersistIfChanged = true)
     }
 
     /**
@@ -265,6 +280,7 @@ class TTSService(
     private fun reconcileSelection(
         voices: List<Voice>,
         preferred: VoiceSelection?,
+        onlyPersistIfChanged: Boolean = false,
     ) {
         val resolved = resolveInitialVoice(voices, preferred)
         if (resolved == null) {
@@ -272,19 +288,29 @@ class TTSService(
             voiceName = ""
             return
         }
-        applyAndPersistSelection(resolved)
+        applyAndPersistSelection(resolved, onlyPersistIfChanged = onlyPersistIfChanged)
     }
 
     /** Stores [selection] in memory and persists it under the active backend id. */
-    private fun applyAndPersistSelection(selection: VoiceSelection) {
+    private fun applyAndPersistSelection(
+        selection: VoiceSelection,
+        onlyPersistIfChanged: Boolean = false,
+    ) {
         languageCode = selection.languageCode
         voiceName = selection.voiceName
-        USER_SETTINGS.backendVoices[backend.id.name] = selection
-        if (backend.id == TtsBackendId.GOOGLE) {
-            USER_SETTINGS.languageCode = selection.languageCode
-            USER_SETTINGS.voiceName = selection.voiceName
+        val previous = USER_SETTINGS.backendVoices[backend.id.name]
+        val googleUnchanged =
+            backend.id != TtsBackendId.GOOGLE ||
+                (USER_SETTINGS.languageCode == selection.languageCode && USER_SETTINGS.voiceName == selection.voiceName)
+        val changed = previous != selection || !googleUnchanged
+        if (!onlyPersistIfChanged || changed) {
+            USER_SETTINGS.backendVoices[backend.id.name] = selection
+            if (backend.id == TtsBackendId.GOOGLE) {
+                USER_SETTINGS.languageCode = selection.languageCode
+                USER_SETTINGS.voiceName = selection.voiceName
+            }
+            ConfigService.saveUserSettings()
         }
-        ConfigService.saveUserSettings()
     }
 }
 

@@ -1,10 +1,14 @@
 package dev.botak.core.services
 
+import io.mockk.every
+import io.mockk.mockk
+import io.mockk.slot
 import java.io.ByteArrayOutputStream
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
@@ -206,6 +210,62 @@ class TTSServiceTest {
     fun `shouldRetryWithNeutralPitch returns false for a non-INVALID_ARGUMENT code`() {
         val e = TtsApiException(503, "UNAVAILABLE", "This voice does not support pitch parameters at this time.")
         assertTrue(!GoogleTtsBackend.shouldRetryWithNeutralPitch(e))
+    }
+
+    @Test
+    fun `GoogleTtsBackend retries once with neutral pitch on unsupported-pitch error`() {
+        val pcmData = byteArrayOf(0x34, 0x12, 0x78, 0x56)
+        val wavData = wavBytes(pcmData)
+        val client = mockk<GoogleTtsClient>()
+        val configs = mutableListOf<AudioConfig>()
+        val configSlot = slot<AudioConfig>()
+        every {
+            client.synthesize("hello", "id-ID", "id-ID-Chirp3-HD-Kore", capture(configSlot))
+        } answers {
+            configs.add(configSlot.captured)
+            if (configs.size == 1) {
+                throw TtsApiException(400, "INVALID_ARGUMENT", "This voice does not support pitch parameters at this time.")
+            }
+            wavData
+        }
+
+        val backend = GoogleTtsBackend(client)
+        val audio = backend.synthesize(SynthesisRequest("hello", "id-ID", "id-ID-Chirp3-HD-Kore", 1.25, 4.0, 24000))
+
+        assertEquals(24000, audio.sampleRateHz)
+        assertEquals(pcmData.toList(), audio.pcmBytes.toList())
+        assertEquals(listOf(4.0, 0.0), configs.map { it.pitch })
+    }
+
+    @Test
+    fun `TTSService init does not write settings file when persisted selection is unchanged`() {
+        val originalSettingsFile = ConfigService.settingsFile
+        val originalVoices = ConfigService.userSettings.backendVoices.toMutableMap()
+        val tempFile = kotlin.io.path.createTempFile("tts-service-nopersist", ".json").toFile()
+        tempFile.delete()
+        ConfigService.settingsFile = tempFile
+        ConfigService.userSettings.backendVoices["PIPER"] = VoiceSelection("id-ID", "id_ID-news_tts-medium")
+        try {
+            val fakeBackend =
+                object : TtsBackend {
+                    override val id: TtsBackendId = TtsBackendId.PIPER
+                    override val supportsPitch: Boolean = false
+
+                    override fun listVoices(): List<Voice> = listOf(voice("id_ID-news_tts-medium", listOf("id-ID")))
+
+                    override fun synthesize(request: SynthesisRequest): SynthesizedAudio = SynthesizedAudio(ByteArray(0), 22050)
+                }
+
+            val service = TTSService(fakeBackend)
+
+            assertEquals("id_ID-news_tts-medium", service.voiceName)
+            assertFalse(tempFile.exists())
+        } finally {
+            ConfigService.userSettings.backendVoices.clear()
+            ConfigService.userSettings.backendVoices.putAll(originalVoices)
+            ConfigService.settingsFile = originalSettingsFile
+            tempFile.delete()
+        }
     }
 
     @Test

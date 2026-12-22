@@ -3,6 +3,8 @@ package dev.botak.core.services
 import com.fasterxml.jackson.databind.ObjectMapper
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.job
+import kotlinx.coroutines.runInterruptible
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -13,6 +15,7 @@ import java.nio.file.Files
 import java.nio.file.StandardCopyOption
 import java.util.Locale
 import java.util.concurrent.TimeUnit
+import kotlin.coroutines.coroutineContext
 
 /**
  * Metadata for a voice model listed in the remote Piper `voices.json` catalog.
@@ -99,11 +102,18 @@ class PiperManager(
     private var catalogCache: List<PiperVoiceInfo>? = null
 
     /**
-     * Returns the Python executable inside [venvDir] when `piper-tts` is installed, or `null`
+     * Returns the Python executable inside [venvDir] when [packageSpec] is installed, or `null`
      * otherwise.
      */
     fun runtimePython(osName: String = System.getProperty("os.name")): File? {
         if (!installedMarkerFile.isFile) return null
+        val installedSpec =
+            try {
+                installedMarkerFile.readText(Charsets.UTF_8).trim()
+            } catch (_: IOException) {
+                return null
+            }
+        if (installedSpec != packageSpec) return null
         return venvPythonCandidates(venvDir, osName).firstOrNull { it.isFile }
     }
 
@@ -180,12 +190,24 @@ class PiperManager(
                 catalogCache?.let { return@withContext it }
             }
             val request = Request.Builder().url(voicesCatalogUrl).get().build()
-            httpClient.newCall(request).execute().use { response ->
-                if (!response.isSuccessful) {
-                    throw RuntimeException("Failed to fetch Piper voice catalog: HTTP ${response.code}")
+            val call = httpClient.newCall(request)
+            val registration =
+                coroutineContext.job.invokeOnCompletion { cause ->
+                    if (cause != null) call.cancel()
                 }
-                val body = response.body?.string() ?: throw RuntimeException("Empty Piper voice catalog response")
-                parseVoicesCatalog(body).also { catalogCache = it }
+            try {
+                call.execute().use { response ->
+                    if (!response.isSuccessful) {
+                        throw RuntimeException("Failed to fetch Piper voice catalog: HTTP ${response.code}")
+                    }
+                    val body = response.body?.string() ?: throw RuntimeException("Empty Piper voice catalog response")
+                    parseVoicesCatalog(body).also { catalogCache = it }
+                }
+            } catch (e: IOException) {
+                ensureActive()
+                throw e
+            } finally {
+                registration.dispose()
             }
         }
 
@@ -263,6 +285,7 @@ class PiperManager(
         val configTarget = File(voicesDir, "${voice.key}.onnx.json")
         val modelPart = File(voicesDir, "${voice.key}.onnx.part")
         val configPart = File(voicesDir, "${voice.key}.onnx.json.part")
+        val modelBackup = File(voicesDir, "${voice.key}.onnx.bak")
         val totalExpected = voice.sizeBytes.takeIf { it > 0 } ?: -1L
 
         try {
@@ -286,48 +309,78 @@ class PiperManager(
                 throw RuntimeException("Downloaded Piper voice files were empty for ${voice.key}")
             }
 
-            moveReplacing(modelPart, modelTarget)
-            moveReplacing(configPart, configTarget)
+            val hadExistingModel = modelTarget.exists()
+            if (hadExistingModel) {
+                moveReplacing(modelTarget, modelBackup)
+            }
+            try {
+                moveReplacing(modelPart, modelTarget)
+                moveReplacing(configPart, configTarget)
+            } catch (e: Exception) {
+                if (hadExistingModel && modelBackup.exists()) {
+                    try {
+                        moveReplacing(modelBackup, modelTarget)
+                    } catch (rollbackError: Exception) {
+                        LOGGER.warn("Failed to restore previous Piper model ${modelTarget.absolutePath}", rollbackError)
+                    }
+                } else {
+                    modelTarget.delete()
+                }
+                throw e
+            }
             LOGGER.info("Installed Piper voice ${voice.key} at ${modelTarget.absolutePath}")
         } finally {
             modelPart.delete()
             configPart.delete()
+            modelBackup.delete()
         }
     }
 
-    /** Streams [url] into [target], checking coroutine cancellation and throttling progress updates. */
+    /** Streams [url] into [target], wiring coroutine cancellation to OkHttp and throttling progress. */
     private suspend fun downloadToFile(
         url: String,
         target: File,
         onProgress: (bytesDownloaded: Long, totalBytes: Long) -> Unit,
-    ) = withContext(Dispatchers.IO) {
+    ) {
         val request = Request.Builder().url(url).get().build()
-        httpClient.newCall(request).execute().use { response ->
-            if (!response.isSuccessful) {
-                throw RuntimeException("Download failed (HTTP ${response.code}) for $url")
+        val call = httpClient.newCall(request)
+        val registration =
+            coroutineContext.job.invokeOnCompletion { cause ->
+                if (cause != null) call.cancel()
             }
-            val body = response.body ?: throw RuntimeException("Empty download body for $url")
-            val total = body.contentLength()
-            body.byteStream().use { input ->
-                target.outputStream().use { output ->
-                    val buffer = ByteArray(BUFFER_SIZE)
-                    var downloaded = 0L
-                    var lastReport = 0L
-                    while (true) {
-                        ensureActive()
-                        val read = input.read(buffer)
-                        if (read == -1) break
-                        output.write(buffer, 0, read)
-                        downloaded += read
-                        val now = System.currentTimeMillis()
-                        if (now - lastReport >= PROGRESS_INTERVAL_MS) {
-                            onProgress(downloaded, total)
-                            lastReport = now
+        try {
+            call.execute().use { response ->
+                if (!response.isSuccessful) {
+                    throw RuntimeException("Download failed (HTTP ${response.code}) for $url")
+                }
+                val body = response.body ?: throw RuntimeException("Empty download body for $url")
+                val total = body.contentLength()
+                body.byteStream().use { input ->
+                    target.outputStream().use { output ->
+                        val buffer = ByteArray(BUFFER_SIZE)
+                        var downloaded = 0L
+                        var lastReport = 0L
+                        while (true) {
+                            coroutineContext.ensureActive()
+                            val read = input.read(buffer)
+                            if (read == -1) break
+                            output.write(buffer, 0, read)
+                            downloaded += read
+                            val now = System.currentTimeMillis()
+                            if (now - lastReport >= PROGRESS_INTERVAL_MS) {
+                                onProgress(downloaded, total)
+                                lastReport = now
+                            }
                         }
+                        onProgress(downloaded, total)
                     }
-                    onProgress(downloaded, total)
                 }
             }
+        } catch (e: IOException) {
+            coroutineContext.ensureActive()
+            throw e
+        } finally {
+            registration.dispose()
         }
     }
 
@@ -336,6 +389,9 @@ class PiperManager(
         private val MAPPER = ObjectMapper()
         private const val BUFFER_SIZE = 8192
         private const val PROGRESS_INTERVAL_MS = 100L
+        private const val COMMAND_TIMEOUT_MINUTES = 10L
+        private const val TAIL_LINES = 6
+        private val SAFE_VOICE_KEY_REGEX = Regex("^[A-Za-z0-9._-]+$")
         internal const val DEFAULT_SAMPLE_RATE_HZ = 22050
 
         /** Builds the default OkHttp client with a raised read timeout for large model downloads. */
@@ -393,11 +449,11 @@ class PiperManager(
             return null
         }
 
-        /** Runs [command], throwing a [RuntimeException] with trailing output if it fails. */
-        private fun runChecked(
+        /** Runs [command] interruptibly with a timeout, throwing a [RuntimeException] with trailing output on failure. */
+        private suspend fun runChecked(
             command: List<String>,
             errorPrefix: String,
-        ) {
+        ) = runInterruptible(Dispatchers.IO) {
             val process =
                 ProcessBuilder(command)
                     .apply {
@@ -405,26 +461,47 @@ class PiperManager(
                         environment()["PYTHONIOENCODING"] = "utf-8"
                     }.redirectErrorStream(true)
                     .start()
-            val output =
-                try {
-                    process.inputStream.bufferedReader(Charsets.UTF_8).readText()
-                } catch (e: InterruptedException) {
-                    process.destroyForcibly()
-                    Thread.currentThread().interrupt()
-                    throw e
+            val tailLines = ArrayDeque<String>()
+            val readerThread =
+                Thread {
+                    try {
+                        process.inputStream.bufferedReader(Charsets.UTF_8).useLines { lines ->
+                            lines.forEach { line ->
+                                synchronized(tailLines) {
+                                    if (tailLines.size == TAIL_LINES) tailLines.removeFirst()
+                                    tailLines.addLast(line)
+                                }
+                            }
+                        }
+                    } catch (_: IOException) {
+                        // Stream closed when the process exits or is destroyed.
+                    }
+                }.apply {
+                    isDaemon = true
+                    name = "piper-cmd-output"
+                    start()
                 }
-            val exitCode =
-                try {
-                    process.waitFor()
-                } catch (e: InterruptedException) {
+            try {
+                val finished = process.waitFor(COMMAND_TIMEOUT_MINUTES, TimeUnit.MINUTES)
+                if (!finished) {
                     process.destroyForcibly()
-                    Thread.currentThread().interrupt()
-                    throw e
+                    throw RuntimeException("$errorPrefix: timed out after $COMMAND_TIMEOUT_MINUTES minutes")
                 }
-            if (exitCode != 0) {
-                val tail = output.trim().lines().takeLast(6).joinToString(" | ")
-                val detail = tail.ifBlank { "exit code $exitCode" }
-                throw RuntimeException("$errorPrefix: $detail")
+                readerThread.join(1000)
+                val exitCode = process.exitValue()
+                if (exitCode != 0) {
+                    val tail = synchronized(tailLines) { tailLines.joinToString(" | ") }.trim()
+                    val detail = tail.ifBlank { "exit code $exitCode" }
+                    throw RuntimeException("$errorPrefix: $detail")
+                }
+            } catch (e: InterruptedException) {
+                process.destroyForcibly()
+                Thread.currentThread().interrupt()
+                throw e
+            } finally {
+                if (process.isAlive) {
+                    process.destroyForcibly()
+                }
             }
         }
 
@@ -467,23 +544,26 @@ class PiperManager(
                 val filesNode = node.path("files")
                 if (!filesNode.isObject) return@forEach
                 var onnxPath: String? = null
+                var onnxSize = 0L
                 var configPath: String? = null
-                var sizeBytes = 0L
+                var configSize = 0L
 
                 filesNode.properties().forEach { (path, meta) ->
                     when {
-                        path.endsWith(".onnx") -> {
+                        onnxPath == null && path.endsWith(".onnx") -> {
                             onnxPath = path
-                            sizeBytes += meta.path("size_bytes").asLong(0L)
+                            onnxSize = meta.path("size_bytes").asLong(0L)
                         }
-                        path.endsWith(".onnx.json") -> {
+                        configPath == null && path.endsWith(".onnx.json") -> {
                             configPath = path
-                            sizeBytes += meta.path("size_bytes").asLong(0L)
+                            configSize = meta.path("size_bytes").asLong(0L)
                         }
                     }
                 }
 
-                if (onnxPath != null && configPath != null) {
+                val selectedOnnx = onnxPath
+                val selectedConfig = configPath
+                if (selectedOnnx != null && selectedConfig != null) {
                     result.add(
                         PiperVoiceInfo(
                             key = key,
@@ -492,9 +572,9 @@ class PiperManager(
                             languageDisplay = languageDisplay,
                             quality = quality,
                             sampleRateHz = sampleRate,
-                            onnxPath = onnxPath!!,
-                            configPath = configPath!!,
-                            sizeBytes = sizeBytes,
+                            onnxPath = selectedOnnx,
+                            configPath = selectedConfig,
+                            sizeBytes = onnxSize + configSize,
                         ),
                     )
                 }
@@ -529,12 +609,11 @@ class PiperManager(
         /** Normalizes underscore-separated locale codes (e.g. `id_ID`) to BCP-47 form (`id-ID`). */
         internal fun normalizeLanguageCode(rawCode: String): String = rawCode.trim().replace('_', '-')
 
-        /** Returns `true` when [key] is a plain file stem with no directory traversal characters. */
+        /** Returns `true` when [key] contains only safe filename characters and is not `.` or `..`. */
         internal fun isSafeVoiceKey(key: String): Boolean =
-            key.isNotBlank() &&
-                !key.contains('/') &&
-                !key.contains('\\') &&
-                !key.contains("..")
+            key != "." &&
+                key != ".." &&
+                SAFE_VOICE_KEY_REGEX.matches(key)
 
         /** Creates [dir] (and any missing parents), throwing if the directory cannot be created. */
         private fun ensureDir(dir: File) {

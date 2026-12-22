@@ -41,10 +41,32 @@ class PiperManagerTest {
         PiperManager(
             rootDir = tempDir.toFile(),
             httpClient = OkHttpClient(),
-            packageSpec = "piper-tts>=1.5,<2",
+            packageSpec = "piper-tts>=1.9,<2",
             voicesBaseUrl = server.url("/voices").toString().trimEnd('/'),
             voicesCatalogUrl = server.url("/voices.json").toString(),
         )
+
+    private fun installFakeVoice(
+        mgr: PiperManager,
+        key: String = "id_ID-news_tts-medium",
+        sampleRateHz: Int = 22050,
+    ) {
+        mgr.voicesDir.mkdirs()
+        File(mgr.voicesDir, "$key.onnx").writeBytes(byteArrayOf(1, 2, 3))
+        File(mgr.voicesDir, "$key.onnx.json")
+            .writeText("""{"audio":{"sample_rate":$sampleRateHz},"language":{"code":"id_ID"}}""")
+    }
+
+    private fun installFakePythonScript(
+        mgr: PiperManager,
+        scriptBody: String,
+    ) {
+        val binPython = File(mgr.venvDir, "bin/python")
+        binPython.parentFile.mkdirs()
+        binPython.writeText("#!/bin/sh\n$scriptBody\n")
+        binPython.setExecutable(true)
+        File(mgr.venvDir, ".piper-tts-installed").writeText("piper-tts>=1.9,<2\n")
+    }
 
     @Test
     fun `venvPythonCandidates and systemPythonCandidates match platform layout`() {
@@ -62,7 +84,7 @@ class PiperManagerTest {
     }
 
     @Test
-    fun `runtimePython returns executable only when marker and binary both exist`() {
+    fun `runtimePython returns executable only when marker matches packageSpec and binary exists`() {
         val mgr = manager()
         assertFalse(mgr.isRuntimeInstalled())
         assertNull(mgr.runtimePython("Linux"))
@@ -73,6 +95,9 @@ class PiperManagerTest {
         assertNull(mgr.runtimePython("Linux"))
 
         File(mgr.venvDir, ".piper-tts-installed").writeText("piper-tts>=1.5,<2\n")
+        assertNull(mgr.runtimePython("Linux"))
+
+        File(mgr.venvDir, ".piper-tts-installed").writeText("piper-tts>=1.9,<2\n")
         assertEquals(binPython, mgr.runtimePython("Linux"))
     }
 
@@ -169,6 +194,8 @@ class PiperManagerTest {
                     sizeBytes = 10,
                 )
             assertFailsWith<IllegalArgumentException> { mgr.downloadVoice(unsafe) }
+            assertFailsWith<IllegalArgumentException> { mgr.downloadVoice(unsafe.copy(key = "en:bad")) }
+            assertFailsWith<IllegalArgumentException> { mgr.downloadVoice(unsafe.copy(key = ".")) }
 
             server.enqueue(MockResponse().setResponseCode(500))
             val valid = unsafe.copy(key = "en_US-test-low")
@@ -194,5 +221,89 @@ class PiperManagerTest {
                 backend.synthesize(SynthesisRequest("halo", "id-ID", "id_ID-news_tts-medium", 1.0, 0.0, 22050))
             }
         assertEquals("RUNTIME_MISSING", ex.status)
+    }
+
+    @Test
+    fun `PiperTtsBackend runs subprocess with expected flags and UTF-8 stdin`() {
+        if (System.getProperty("os.name").lowercase().contains("win")) return
+        val mgr = manager()
+        installFakeVoice(mgr, sampleRateHz = 22050)
+        val argsFile = File(tempDir.toFile(), "args.txt")
+        val stdinFile = File(tempDir.toFile(), "stdin.txt")
+        installFakePythonScript(
+            mgr,
+            """
+            printf '%s\n' "${'$'}@" > "${argsFile.absolutePath}"
+            cat > "${stdinFile.absolutePath}"
+            printf '\001\002\003\004'
+            """.trimIndent(),
+        )
+
+        val backend = PiperTtsBackend(mgr)
+        val audio = backend.synthesize(SynthesisRequest("halo dunia é", "id-ID", "id_ID-news_tts-medium", 2.0, 0.0, 24000))
+
+        assertEquals(22050, audio.sampleRateHz)
+        assertEquals(listOf<Byte>(1, 2, 3, 4), audio.pcmBytes.toList())
+        assertEquals("halo dunia é\n", stdinFile.readText(Charsets.UTF_8))
+        val args = argsFile.readLines()
+        assertTrue(args.contains("piper_tts"))
+        assertTrue(args.contains("--length-scale"))
+        assertEquals("0.5000", args[args.indexOf("--length-scale") + 1])
+        assertTrue(args.contains("--output-raw"))
+    }
+
+    @Test
+    fun `PiperTtsBackend maps nonzero exit, empty audio, and timeout to TtsApiException`() {
+        if (System.getProperty("os.name").lowercase().contains("win")) return
+        val mgr = manager()
+        installFakeVoice(mgr)
+
+        installFakePythonScript(mgr, "echo 'boom stderr' >&2; exit 2")
+        val err =
+            assertFailsWith<TtsApiException> {
+                PiperTtsBackend(mgr).synthesize(SynthesisRequest("halo", "id-ID", "id_ID-news_tts-medium", 1.0, 0.0, 22050))
+            }
+        assertEquals("PROCESS_ERROR", err.status)
+        assertTrue(err.message!!.contains("boom stderr"))
+
+        installFakePythonScript(mgr, "exit 0")
+        val empty =
+            assertFailsWith<TtsApiException> {
+                PiperTtsBackend(mgr).synthesize(SynthesisRequest("halo", "id-ID", "id_ID-news_tts-medium", 1.0, 0.0, 22050))
+            }
+        assertEquals("EMPTY_AUDIO", empty.status)
+
+        installFakePythonScript(mgr, "sleep 5")
+        val timeout =
+            assertFailsWith<TtsApiException> {
+                PiperTtsBackend(mgr, timeoutSeconds = 1L)
+                    .synthesize(SynthesisRequest("halo", "id-ID", "id_ID-news_tts-medium", 1.0, 0.0, 22050))
+            }
+        assertEquals("TIMEOUT", timeout.status)
+    }
+
+    @Test
+    fun `parseVoicesCatalog counts only the selected onnx and json files`() {
+        val json =
+            """
+            {
+              "en_US-dup-low": {
+                "key": "en_US-dup-low",
+                "name": "dup",
+                "language": { "code": "en_US" },
+                "audio": { "sample_rate": 16000, "quality": "low" },
+                "files": {
+                  "en/first.onnx": { "size_bytes": 100 },
+                  "en/second.onnx": { "size_bytes": 999 },
+                  "en/first.onnx.json": { "size_bytes": 25 },
+                  "en/second.onnx.json": { "size_bytes": 888 }
+                }
+              }
+            }
+            """.trimIndent()
+        val entry = PiperManager.parseVoicesCatalog(json).single()
+        assertEquals("en/first.onnx", entry.onnxPath)
+        assertEquals("en/first.onnx.json", entry.configPath)
+        assertEquals(125L, entry.sizeBytes)
     }
 }

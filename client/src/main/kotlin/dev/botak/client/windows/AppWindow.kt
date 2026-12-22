@@ -12,7 +12,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
+import kotlinx.coroutines.runInterruptible
 import org.slf4j.LoggerFactory
 import java.awt.BorderLayout
 import java.awt.Color
@@ -229,7 +229,7 @@ class AppWindow(
                 showStatus("Synthesizing…", Theme.muted)
                 try {
                     val ttsService = ttsProvider.get()
-                    val speech = withContext(Dispatchers.IO) { ttsService.synthesize(text) }
+                    val speech = runInterruptible(Dispatchers.IO) { ttsService.synthesize(text) }
 
                     setBusy(StatusIconButton.State.PLAYING)
                     showStatus("Now playing: $text", Theme.muted)
