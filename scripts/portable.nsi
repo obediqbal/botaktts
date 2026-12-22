@@ -9,6 +9,8 @@
 Name "BotakTTS Portable"
 OutFile "BotakTTS-${VERSION}-Portable.exe"
 Unicode True
+; Solid LZMA gives a much smaller download than the default zlib compression.
+SetCompressor /SOLID lzma
 RequestExecutionLevel user
 SilentInstall silent
 AutoCloseWindow true

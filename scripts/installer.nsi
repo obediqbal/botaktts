@@ -11,6 +11,8 @@
 Name "BotakTTS"
 OutFile "BotakTTS-${VERSION}-Setup.exe"
 Unicode True
+; Solid LZMA gives a much smaller download than the default zlib compression.
+SetCompressor /SOLID lzma
 InstallDir "$PROGRAMFILES64\BotakTTS"
 InstallDirRegKey HKLM "Software\BotakTTS" "InstallDir"
 RequestExecutionLevel admin

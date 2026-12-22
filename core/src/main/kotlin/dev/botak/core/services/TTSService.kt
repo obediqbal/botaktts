@@ -1,16 +1,5 @@
 package dev.botak.core.services
 
-import com.google.api.gax.core.FixedCredentialsProvider
-import com.google.api.gax.rpc.ApiException
-import com.google.api.gax.rpc.StatusCode
-import com.google.cloud.texttospeech.v1.AudioConfig
-import com.google.cloud.texttospeech.v1.AudioEncoding
-import com.google.cloud.texttospeech.v1.SynthesisInput
-import com.google.cloud.texttospeech.v1.SynthesizeSpeechRequest
-import com.google.cloud.texttospeech.v1.TextToSpeechClient
-import com.google.cloud.texttospeech.v1.TextToSpeechSettings
-import com.google.cloud.texttospeech.v1.Voice
-import com.google.cloud.texttospeech.v1.VoiceSelectionParams
 import org.slf4j.LoggerFactory
 import java.io.ByteArrayInputStream
 import javax.sound.sampled.AudioSystem
@@ -19,9 +8,10 @@ import kotlin.math.min
 /**
  * Provides text-to-speech synthesis through the Google Cloud Text-to-Speech API.
  *
- * The service owns a lazily created [TextToSpeechClient] that is rebuilt whenever the cached OAuth
- * credentials expire. Voice selection, pitch, speed and sample rate are configurable; pitch and
- * speed changes are validated, applied to the audio config, and persisted to user settings.
+ * Requests go to the API's REST endpoints through a small JSON-over-HTTPS client, authenticated
+ * with an OAuth access token that [CredentialsService] refreshes whenever it nears expiry. Voice
+ * selection, pitch, speed and sample rate are configurable; pitch and speed changes are validated,
+ * applied to the audio config, and persisted to user settings.
  *
  * Voice listings are cached after the first fetch from the API to avoid repeated network calls.
  */
@@ -71,13 +61,11 @@ class TTSService {
             pitch: Double,
             sampleRateHertz: Int = DEFAULT_SAMPLE_RATE,
         ): AudioConfig =
-            AudioConfig
-                .newBuilder()
-                .setAudioEncoding(AudioEncoding.LINEAR16)
-                .setPitch(pitch)
-                .setSpeakingRate(speed)
-                .setSampleRateHertz(sampleRateHertz)
-                .build()
+            AudioConfig(
+                pitch = pitch,
+                speakingRate = speed,
+                sampleRateHertz = sampleRateHertz,
+            )
 
         /**
          * Decodes a Google LINEAR16 response into raw PCM bytes.
@@ -106,7 +94,7 @@ class TTSService {
         internal fun filterVoicesByLanguage(
             voices: List<Voice>,
             languageCode: String,
-        ): List<Voice> = voices.filter { it.languageCodesList.contains(languageCode) }
+        ): List<Voice> = voices.filter { it.languageCodes.contains(languageCode) }
 
         /**
          * Returns the distinct set of BCP-47 language codes supported by [voices].
@@ -116,8 +104,7 @@ class TTSService {
          */
         internal fun distinctLanguageCodes(voices: List<Voice>): List<String> =
             voices
-                .map { it.languageCodesList }
-                .flatten()
+                .flatMap { it.languageCodes }
                 .distinct()
 
         /**
@@ -133,33 +120,27 @@ class TTSService {
         ): Voice? = voices.firstOrNull { it.name == name }
 
         /**
-         * Determines whether an [ApiException] indicates the selected voice does not support pitch
+         * Determines whether a [TtsApiException] indicates the selected voice does not support pitch
          * parameters, in which case synthesis should be retried with a neutral pitch.
+         *
+         * The API reports this as `INVALID_ARGUMENT` with the message "This voice does not support
+         * pitch parameters at this time."; the message is matched on its stable middle part.
          *
          * @param e the exception raised by the synthesize call.
          * @return `true` when the error is the specific unsupported-pitch `INVALID_ARGUMENT` failure.
          */
-        internal fun shouldRetryWithNeutralPitch(e: ApiException): Boolean =
-            e.statusCode.code == StatusCode.Code.INVALID_ARGUMENT &&
-                e.message == "io.grpc.StatusRuntimeException: INVALID_ARGUMENT: This voice does not support pitch parameters at this time."
+        internal fun shouldRetryWithNeutralPitch(e: TtsApiException): Boolean =
+            e.status == "INVALID_ARGUMENT" &&
+                e.message?.contains("does not support pitch parameters") == true
     }
 
     private val credentialsService = CredentialsService()
 
-    private var client: TextToSpeechClient? = null
-        get() {
-            if (field == null || !credentialsService.isCredentialsValid()) {
-                field?.close()
-                val clientSettings =
-                    TextToSpeechSettings
-                        .newBuilder()
-                        .setCredentialsProvider(
-                            FixedCredentialsProvider.create(credentialsService.obtainCredentials()),
-                        ).build()
-                field = TextToSpeechClient.create(clientSettings)
-            }
-            return field
-        }
+    private val client =
+        GoogleTtsClient(
+            accessTokenProvider = { credentialsService.obtainAccessToken().tokenValue },
+            baseUrl = ConfigService.getString("ttsApiUrl").trimEnd('/'),
+        )
 
     /** The BCP-47 language code of the currently selected voice. */
     var languageCode: String = USER_SETTINGS.languageCode
@@ -197,7 +178,6 @@ class TTSService {
             LOGGER.info("Set speed to $speed")
         }
     private lateinit var audioConfig: AudioConfig
-    private lateinit var voiceSelectionParams: VoiceSelectionParams
 
     /** The sample rate (in hertz) used for synthesized audio, e.g. `24000`. */
     var sampleRateHz: Int = DEFAULT_SAMPLE_RATE
@@ -213,7 +193,7 @@ class TTSService {
     private fun getAllVoices(): List<Voice> {
         if (allVoicesCache == null) {
             LOGGER.debug("Fetching all voices...")
-            allVoicesCache = client!!.listVoices("").voicesList
+            allVoicesCache = client.listVoices()
         } else {
             LOGGER.debug("Using cached all voices")
         }
@@ -251,13 +231,6 @@ class TTSService {
         val voice = findVoiceByName(listVoices, voiceName)
         require(voice != null) { "Can't find $voiceName in $languageCode" }
 
-        voiceSelectionParams =
-            VoiceSelectionParams
-                .newBuilder()
-                .setLanguageCode(languageCode)
-                .setName(voiceName)
-                .build()
-
         this.languageCode = languageCode
         this.voiceName = voiceName
 
@@ -279,32 +252,21 @@ class TTSService {
      *
      * @param text The text to synthesize.
      * @return the synthesized audio content as a byte array.
-     * @throws ApiException if the API call fails with a non-recoverable error.
+     * @throws TtsApiException if the API call fails with a non-recoverable error.
+     * @throws java.io.IOException if the request fails at the network level.
      *
      * TODO: Add feedback that the voice doesn't support the Pitch parameter.
      */
     fun synthesizeSpeech(text: String): ByteArray {
         LOGGER.debug("Synthesizing speech... text=$text")
-        val input = SynthesisInput.newBuilder().setText(text).build()
-        val requestBuilder =
-            SynthesizeSpeechRequest
-                .newBuilder()
-                .setInput(input)
-                .setVoice(voiceSelectionParams)
         return try {
-            val request =
-                requestBuilder
-                    .setAudioConfig(audioConfig)
-                    .build()
-            decodeLinear16AudioContent(client!!.synthesizeSpeech(request).audioContent.toByteArray())
-        } catch (e: ApiException) {
+            decodeLinear16AudioContent(client.synthesize(text, languageCode, voiceName, audioConfig))
+        } catch (e: TtsApiException) {
             if (shouldRetryWithNeutralPitch(e)) {
                 LOGGER.warn(e.message)
-                val request =
-                    requestBuilder
-                        .setAudioConfig(createAudioConfig(speed, 0.0))
-                        .build()
-                decodeLinear16AudioContent(client!!.synthesizeSpeech(request).audioContent.toByteArray())
+                decodeLinear16AudioContent(
+                    client.synthesize(text, languageCode, voiceName, createAudioConfig(speed, 0.0)),
+                )
             } else {
                 throw e
             }

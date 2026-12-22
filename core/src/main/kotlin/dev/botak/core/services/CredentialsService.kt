@@ -1,21 +1,28 @@
 package dev.botak.core.services
 
-import com.fasterxml.jackson.module.kotlin.jacksonObjectMapper
-import com.fasterxml.jackson.module.kotlin.readValue
-import com.google.auth.oauth2.AccessToken
-import com.google.auth.oauth2.GoogleCredentials
+import com.fasterxml.jackson.databind.ObjectMapper
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.time.Instant
 import java.util.Date
 
 /**
+ * An OAuth access token together with the moment it stops being valid.
+ *
+ * @property tokenValue The bearer token string sent in the `Authorization` header.
+ * @property expirationTime When the token expires, or `null` when unknown (treated as expired).
+ */
+data class AccessToken(
+    val tokenValue: String,
+    val expirationTime: Date?,
+)
+
+/**
  * Manages OAuth access tokens used to authenticate against the Google Cloud Text-to-Speech API.
  *
  * Tokens are issued by a remote token-issuer function (see `tokenIssuerUrl` in the configuration)
- * and cached until they expire. The underlying [GoogleCredentials] are lazily (re)created whenever
- * the cached token is expired, so callers can always obtain a fresh, valid credential via
- * [obtainCredentials].
+ * and cached until they expire. The cached token is replaced whenever it is expired, so callers
+ * can always obtain a fresh, valid token via [obtainAccessToken].
  *
  * @param accessToken The initial access token; defaults to an empty token with no expiration,
  *   which forces a fetch on first use.
@@ -31,32 +38,35 @@ class CredentialsService(
          *
          * This safety margin closes a time-of-check/time-of-use race in [isTokenExpired]: without
          * it, a token that reads as "valid" with only seconds left could lapse while an in-flight
-         * Text-to-Speech request is still using it. The cached [GoogleCredentials] built via
-         * [GoogleCredentials.create] from a bare access token cannot self-refresh, so an expired
-         * token surfaces as a failed (`UNAUTHENTICATED`) request rather than a transparent refresh.
+         * Text-to-Speech request is still using it. A bare access token cannot self-refresh, so an
+         * expired token surfaces as a failed (`UNAUTHENTICATED`) request rather than a transparent
+         * refresh.
          * Five minutes mirrors the conservative refresh lead time used by Google's own auth
          * libraries.
          */
         internal const val TOKEN_SAFETY_MARGIN_MS: Long = 5 * 60 * 1000L
+
+        private val MAPPER = ObjectMapper()
     }
 
-    private var cachedCredentials: GoogleCredentials? = null
-        get() {
-            if (isTokenExpired()) {
-                accessToken = fetchAccessToken()
-                field = GoogleCredentials.create(accessToken)
-            }
-            return field
-        }
     private val client by lazy { OkHttpClient() }
 
     /**
-     * Returns valid [GoogleCredentials] for the Google Cloud TTS API, refreshing the access token
-     * first if the cached one has expired.
+     * Returns a valid [AccessToken] for the Google Cloud TTS API, fetching a new one from the
+     * token issuer first if the cached one has expired (or is about to).
      *
-     * @throws RuntimeException if credentials could not be obtained.
+     * Synchronized so concurrent callers share a single refresh instead of each fetching a token.
+     *
+     * @return the cached or freshly issued access token.
+     * @throws RuntimeException if a new token is needed and could not be fetched.
      */
-    fun obtainCredentials(): GoogleCredentials = cachedCredentials ?: throw RuntimeException("Failed to obtain credentials")
+    @Synchronized
+    fun obtainAccessToken(): AccessToken {
+        if (isTokenExpired()) {
+            accessToken = fetchAccessToken()
+        }
+        return accessToken
+    }
 
     /** Returns `true` when the currently cached access token is still valid (not expired). */
     fun isCredentialsValid(): Boolean = !isTokenExpired()
@@ -101,14 +111,11 @@ class CredentialsService(
      * this as private.
      *
      * @return a freshly issued [AccessToken] with its expiration time.
-     * @throws RuntimeException if the request fails or the response body is empty/invalid.
+     * @throws RuntimeException if the request fails or the response body lacks a token or
+     *   expiration timestamp.
+     * @throws com.fasterxml.jackson.core.JsonProcessingException if the response body is not JSON.
      */
     internal fun fetchAccessToken(): AccessToken {
-        data class TokenBody(
-            val accessToken: String,
-            val expirationTimestamp: Long,
-        )
-
         LOGGER.debug("Fetching new access token...")
 
         val url = ConfigService.getString("tokenIssuerUrl")
@@ -124,14 +131,20 @@ class CredentialsService(
                 throw RuntimeException("Failed to fetch access token: HTTP ${response.code}")
             }
             val body = response.body?.string() ?: throw RuntimeException("Empty response body")
-            val tokenBody = jacksonObjectMapper().readValue<TokenBody>(body)
+            val tokenBody = MAPPER.readTree(body)
+            val tokenValue =
+                tokenBody.path("accessToken").takeIf { it.isTextual }?.asText()
+                    ?: throw RuntimeException("Token response is missing accessToken")
+            val expirationTimestamp =
+                tokenBody.path("expirationTimestamp").takeIf { it.isIntegralNumber }?.asLong()
+                    ?: throw RuntimeException("Token response is missing expirationTimestamp")
 
-            val expirationInstant = Instant.ofEpochMilli(tokenBody.expirationTimestamp * 1000)
+            val expirationInstant = Instant.ofEpochMilli(expirationTimestamp * 1000)
             val dateExpiration = Date.from(expirationInstant)
 
             LOGGER.debug("Successfully fetched new access token, expiring at $dateExpiration")
 
-            return AccessToken(tokenBody.accessToken, dateExpiration)
+            return AccessToken(tokenValue, dateExpiration)
         }
     }
 }

@@ -19,11 +19,17 @@ private val LOGGER = LoggerFactory.getLogger("dev.botak.client.Utils")
  * topmost and back, then restoring, activating and focusing it. The input queues are detached
  * again afterwards.
  *
- * If the native calls fail, the method falls back to [Window.toFront].
+ * If the native calls fail, the method falls back to [Window.toFront]. On other operating systems
+ * the Win32 calls are skipped and the window is simply raised and asked for focus.
  *
  * @param window The window to focus.
  */
 fun forceFocusToWindow(window: Window) {
+    if (!System.getProperty("os.name").lowercase().contains("win")) {
+        window.toFront()
+        window.requestFocus()
+        return
+    }
     try {
         // First, bring the window to the front
         window.toFront()

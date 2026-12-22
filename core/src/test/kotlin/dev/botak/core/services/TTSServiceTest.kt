@@ -1,11 +1,5 @@
 package dev.botak.core.services
 
-import com.google.api.gax.rpc.ApiException
-import com.google.api.gax.rpc.StatusCode
-import com.google.cloud.texttospeech.v1.AudioEncoding
-import com.google.cloud.texttospeech.v1.Voice
-import io.mockk.every
-import io.mockk.mockk
 import java.io.ByteArrayOutputStream
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
@@ -23,7 +17,7 @@ import kotlin.test.assertTrue
  */
 class TTSServiceTest {
     /**
-     * Builds a [Voice] proto with the given [name] and language [codes].
+     * Builds a [Voice] with the given [name] and language [codes].
      *
      * @param name the voice name.
      * @param codes the BCP-47 language codes the voice supports.
@@ -32,12 +26,7 @@ class TTSServiceTest {
     private fun voice(
         name: String,
         codes: List<String>,
-    ): Voice =
-        Voice
-            .newBuilder()
-            .setName(name)
-            .addAllLanguageCodes(codes)
-            .build()
+    ): Voice = Voice(name, codes)
 
     /**
      * Builds a minimal little-endian PCM WAV file around [pcmData].
@@ -135,7 +124,7 @@ class TTSServiceTest {
     fun `buildAudioConfig sets LINEAR16 encoding, pitch, rate and default sample rate`() {
         val config = TTSService.buildAudioConfig(speed = 1.5, pitch = -3.0)
 
-        assertEquals(AudioEncoding.LINEAR16, config.audioEncoding)
+        assertEquals(AudioConfig.LINEAR16, config.audioEncoding)
         assertEquals(-3.0, config.pitch)
         assertEquals(1.5, config.speakingRate)
         // The default sample rate is sourced from application.conf `defaults.sampleRate` (24000).
@@ -146,7 +135,7 @@ class TTSServiceTest {
     fun `buildAudioConfig honors a custom sample rate of 48000`() {
         val config = TTSService.buildAudioConfig(speed = 2.0, pitch = 5.0, sampleRateHertz = 48000)
 
-        assertEquals(AudioEncoding.LINEAR16, config.audioEncoding)
+        assertEquals(AudioConfig.LINEAR16, config.audioEncoding)
         assertEquals(5.0, config.pitch)
         assertEquals(2.0, config.speakingRate)
         assertEquals(48000, config.sampleRateHertz)
@@ -156,7 +145,7 @@ class TTSServiceTest {
     fun `buildAudioConfig with 24000 sample rate produces the expected fields`() {
         val config = TTSService.buildAudioConfig(speed = 1.0, pitch = 0.0, sampleRateHertz = 24000)
 
-        assertEquals(AudioEncoding.LINEAR16, config.audioEncoding)
+        assertEquals(AudioConfig.LINEAR16, config.audioEncoding)
         assertEquals(0.0, config.pitch)
         assertEquals(1.0, config.speakingRate)
         assertEquals(24000, config.sampleRateHertz)
@@ -242,38 +231,21 @@ class TTSServiceTest {
 
     @Test
     fun `shouldRetryWithNeutralPitch returns true for the exact unsupported-pitch error`() {
-        val e = mockk<ApiException>(relaxed = true)
-        every { e.statusCode } returns
-            mockk {
-                every { code } returns StatusCode.Code.INVALID_ARGUMENT
-            }
-        every { e.message } returns
-            "io.grpc.StatusRuntimeException: INVALID_ARGUMENT: This voice does not support pitch parameters at this time."
+        val e = TtsApiException(400, "INVALID_ARGUMENT", "This voice does not support pitch parameters at this time.")
 
         assertTrue(TTSService.shouldRetryWithNeutralPitch(e))
     }
 
     @Test
     fun `shouldRetryWithNeutralPitch returns false for INVALID_ARGUMENT with a different message`() {
-        val e = mockk<ApiException>(relaxed = true)
-        every { e.statusCode } returns
-            mockk {
-                every { code } returns StatusCode.Code.INVALID_ARGUMENT
-            }
-        every { e.message } returns "Some other invalid argument error"
+        val e = TtsApiException(400, "INVALID_ARGUMENT", "Some other invalid argument error")
 
         assertTrue(!TTSService.shouldRetryWithNeutralPitch(e))
     }
 
     @Test
     fun `shouldRetryWithNeutralPitch returns false for a non-INVALID_ARGUMENT code`() {
-        val e = mockk<ApiException>(relaxed = true)
-        every { e.statusCode } returns
-            mockk {
-                every { code } returns StatusCode.Code.UNAVAILABLE
-            }
-        every { e.message } returns
-            "io.grpc.StatusRuntimeException: INVALID_ARGUMENT: This voice does not support pitch parameters at this time."
+        val e = TtsApiException(503, "UNAVAILABLE", "This voice does not support pitch parameters at this time.")
 
         assertTrue(!TTSService.shouldRetryWithNeutralPitch(e))
     }

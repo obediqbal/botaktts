@@ -12,6 +12,7 @@
 - **Virtual Mic Integration**: Output TTS directly to your voice chat via a virtual microphone.
 - **Hotkey Support**: Instantly show or hide the app window with a customizable hotkey for in-game convenience.
 - **User Friendly**: Simple interface focused on fast message input and clear controls.
+- **OBS Subtitles**: Show what is being spoken on stream by adding the built-in subtitle page as an OBS browser source (enable it in Settings).
 
 ## Use Cases
 
