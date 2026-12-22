@@ -1,6 +1,7 @@
 package dev.botak.client
 
 import dev.botak.core.services.TTSService
+import dev.botak.core.services.TtsBackendId
 import io.mockk.mockk
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -12,8 +13,8 @@ import kotlin.test.assertFailsWith
 import kotlin.test.assertSame
 
 /**
- * Unit tests for [TtsProvider]. The factory is replaced so no [TTSService] is really constructed
- * (which would need the network).
+ * Unit tests for [TtsProvider]. Backend lookup, persistence, and creation are replaced so tests
+ * never touch the network or the real settings file.
  */
 class TtsProviderTest {
     @Test
@@ -22,7 +23,10 @@ class TtsProviderTest {
             val service = mockk<TTSService>()
             val calls = AtomicInteger()
             val provider =
-                TtsProvider {
+                TtsProvider(
+                    readActiveBackend = { TtsBackendId.GOOGLE },
+                    persistActiveBackend = {},
+                ) {
                     calls.incrementAndGet()
                     service
                 }
@@ -38,7 +42,10 @@ class TtsProviderTest {
             val service = mockk<TTSService>()
             val calls = AtomicInteger()
             val provider =
-                TtsProvider {
+                TtsProvider(
+                    readActiveBackend = { TtsBackendId.GOOGLE },
+                    persistActiveBackend = {},
+                ) {
                     calls.incrementAndGet()
                     Thread.sleep(100)
                     service
@@ -56,7 +63,10 @@ class TtsProviderTest {
             val service = mockk<TTSService>()
             val calls = AtomicInteger()
             val provider =
-                TtsProvider {
+                TtsProvider(
+                    readActiveBackend = { TtsBackendId.GOOGLE },
+                    persistActiveBackend = {},
+                ) {
                     if (calls.incrementAndGet() == 1) throw RuntimeException("token issuer down")
                     service
                 }
@@ -65,5 +75,28 @@ class TtsProviderTest {
             assertEquals("token issuer down", ex.message)
             assertSame(service, provider.get())
             assertEquals(2, calls.get())
+        }
+
+    @Test
+    fun `switchBackend persists selection and replaces cached service`() =
+        runBlocking {
+            val googleService = mockk<TTSService>()
+            val piperService = mockk<TTSService>()
+            var storedBackend = TtsBackendId.GOOGLE
+            val requested = mutableListOf<TtsBackendId>()
+            val provider =
+                TtsProvider(
+                    readActiveBackend = { storedBackend },
+                    persistActiveBackend = { storedBackend = it },
+                ) { id ->
+                    requested.add(id)
+                    if (id == TtsBackendId.GOOGLE) googleService else piperService
+                }
+
+            assertSame(googleService, provider.get())
+            assertSame(piperService, provider.switchBackend(TtsBackendId.PIPER))
+            assertSame(piperService, provider.get())
+            assertEquals(listOf(TtsBackendId.GOOGLE, TtsBackendId.PIPER), requested)
+            assertEquals(TtsBackendId.PIPER, storedBackend)
         }
 }

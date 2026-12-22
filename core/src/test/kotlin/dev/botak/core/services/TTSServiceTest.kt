@@ -9,31 +9,14 @@ import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 /**
- * Unit tests for the pure companion-object helpers extracted from [TTSService].
- *
- * These tests exercise validation, audio-config construction, voice filtering, language-code
- * deduplication, voice lookup and pitch-retry classification without instantiating [TTSService]
- * (whose `init` requires live OAuth credentials and a network call to the Google Cloud TTS API).
+ * Unit tests for [TTSService], [GoogleTtsBackend] helpers, and shared audio decoding.
  */
 class TTSServiceTest {
-    /**
-     * Builds a [Voice] with the given [name] and language [codes].
-     *
-     * @param name the voice name.
-     * @param codes the BCP-47 language codes the voice supports.
-     * @return the constructed [Voice].
-     */
     private fun voice(
         name: String,
         codes: List<String>,
     ): Voice = Voice(name, codes)
 
-    /**
-     * Builds a minimal little-endian PCM WAV file around [pcmData].
-     *
-     * @param pcmData the raw PCM data chunk bytes.
-     * @return a valid RIFF/WAVE byte stream containing [pcmData].
-     */
     private fun wavBytes(pcmData: ByteArray): ByteArray {
         val output = ByteArrayOutputStream()
         output.write("RIFF".toByteArray(Charsets.US_ASCII))
@@ -53,12 +36,10 @@ class TTSServiceTest {
         return output.toByteArray()
     }
 
-    /** Writes [value] as a little-endian 32-bit integer. */
     private fun ByteArrayOutputStream.writeIntLE(value: Int) {
         write(ByteBuffer.allocate(4).order(ByteOrder.LITTLE_ENDIAN).putInt(value).array())
     }
 
-    /** Writes [value] as a little-endian 16-bit integer. */
     private fun ByteArrayOutputStream.writeShortLE(value: Int) {
         write(ByteBuffer.allocate(2).order(ByteOrder.LITTLE_ENDIAN).putShort(value.toShort()).array())
     }
@@ -68,14 +49,13 @@ class TTSServiceTest {
         val pcmData = byteArrayOf(0x34, 0x12, 0x78, 0x56, 0x00, 0x00)
         val wavData = wavBytes(pcmData)
 
-        val decoded = TTSService.decodeLinear16AudioContent(wavData)
+        val decoded = decodeLinear16AudioContent(wavData)
 
         assertEquals(pcmData.toList(), decoded.toList())
     }
 
     @Test
     fun `validatePitch accepts boundary and valid in-range values`() {
-        // Should not throw.
         TTSService.validatePitch(-20.0)
         TTSService.validatePitch(20.0)
         TTSService.validatePitch(0.0)
@@ -99,7 +79,6 @@ class TTSServiceTest {
 
     @Test
     fun `validateSpeed accepts boundary and valid in-range values`() {
-        // Should not throw.
         TTSService.validateSpeed(0.25)
         TTSService.validateSpeed(4.0)
         TTSService.validateSpeed(1.0)
@@ -121,34 +100,23 @@ class TTSServiceTest {
     }
 
     @Test
-    fun `buildAudioConfig sets LINEAR16 encoding, pitch, rate and default sample rate`() {
-        val config = TTSService.buildAudioConfig(speed = 1.5, pitch = -3.0)
+    fun `buildAudioConfig sets LINEAR16 encoding, pitch, rate and sample rate`() {
+        val config = GoogleTtsBackend.buildAudioConfig(speed = 1.5, pitch = -3.0, sampleRateHertz = 24000)
 
         assertEquals(AudioConfig.LINEAR16, config.audioEncoding)
         assertEquals(-3.0, config.pitch)
         assertEquals(1.5, config.speakingRate)
-        // The default sample rate is sourced from application.conf `defaults.sampleRate` (24000).
-        assertEquals(ConfigService.getInt("defaults.sampleRate"), config.sampleRateHertz)
+        assertEquals(24000, config.sampleRateHertz)
     }
 
     @Test
     fun `buildAudioConfig honors a custom sample rate of 48000`() {
-        val config = TTSService.buildAudioConfig(speed = 2.0, pitch = 5.0, sampleRateHertz = 48000)
+        val config = GoogleTtsBackend.buildAudioConfig(speed = 2.0, pitch = 5.0, sampleRateHertz = 48000)
 
         assertEquals(AudioConfig.LINEAR16, config.audioEncoding)
         assertEquals(5.0, config.pitch)
         assertEquals(2.0, config.speakingRate)
         assertEquals(48000, config.sampleRateHertz)
-    }
-
-    @Test
-    fun `buildAudioConfig with 24000 sample rate produces the expected fields`() {
-        val config = TTSService.buildAudioConfig(speed = 1.0, pitch = 0.0, sampleRateHertz = 24000)
-
-        assertEquals(AudioConfig.LINEAR16, config.audioEncoding)
-        assertEquals(0.0, config.pitch)
-        assertEquals(1.0, config.speakingRate)
-        assertEquals(24000, config.sampleRateHertz)
     }
 
     @Test
@@ -158,21 +126,13 @@ class TTSServiceTest {
         val both = voice("both", listOf("en-US", "en-GB"))
         val voices = listOf(usOnly, gbOnly, both)
 
-        val us = TTSService.filterVoicesByLanguage(voices, "en-US")
-        assertEquals(listOf(usOnly, both), us)
-
-        val gb = TTSService.filterVoicesByLanguage(voices, "en-GB")
-        assertEquals(listOf(gbOnly, both), gb)
+        assertEquals(listOf(usOnly, both), TTSService.filterVoicesByLanguage(voices, "en-US"))
+        assertEquals(listOf(gbOnly, both), TTSService.filterVoicesByLanguage(voices, "en-GB"))
     }
 
     @Test
     fun `filterVoicesByLanguage returns empty when no voice matches`() {
-        val voices =
-            listOf(
-                voice("a", listOf("en-US")),
-                voice("b", listOf("en-GB")),
-            )
-
+        val voices = listOf(voice("a", listOf("en-US")), voice("b", listOf("en-GB")))
         assertTrue(TTSService.filterVoicesByLanguage(voices, "id-ID").isEmpty())
     }
 
@@ -207,46 +167,91 @@ class TTSServiceTest {
 
     @Test
     fun `findVoiceByName returns null when no voice matches`() {
-        val voices =
-            listOf(
-                voice("A", listOf("en-US")),
-                voice("B", listOf("en-US")),
-                voice("C", listOf("en-US")),
-            )
-
+        val voices = listOf(voice("A", listOf("en-US")), voice("B", listOf("en-US")))
         assertNull(TTSService.findVoiceByName(voices, "Z"))
     }
 
     @Test
-    fun `findVoiceByName returns the first match when duplicates exist`() {
-        val first = voice("A", listOf("en-US"))
-        val second = voice("A", listOf("en-GB"))
-        val voices = listOf(first, second)
+    fun `resolveInitialVoice returns preferred when present and falls back otherwise`() {
+        val voices =
+            listOf(
+                voice("id_ID-news_tts-medium", listOf("id-ID")),
+                voice("en_US-lessac-medium", listOf("en-US")),
+            )
 
-        val result = TTSService.findVoiceByName(voices, "A")
-        assertEquals(first, result)
-        // Identity check: the first occurrence is returned, not the second.
-        assertTrue(result === first)
+        assertEquals(
+            VoiceSelection("en-US", "en_US-lessac-medium"),
+            TTSService.resolveInitialVoice(voices, VoiceSelection("en-US", "en_US-lessac-medium")),
+        )
+        assertEquals(
+            VoiceSelection("id-ID", "id_ID-news_tts-medium"),
+            TTSService.resolveInitialVoice(voices, VoiceSelection("id-ID", "id-ID-Chirp3-HD-Kore")),
+        )
+        assertNull(TTSService.resolveInitialVoice(emptyList(), VoiceSelection("id-ID", "missing")))
     }
 
     @Test
     fun `shouldRetryWithNeutralPitch returns true for the exact unsupported-pitch error`() {
         val e = TtsApiException(400, "INVALID_ARGUMENT", "This voice does not support pitch parameters at this time.")
-
-        assertTrue(TTSService.shouldRetryWithNeutralPitch(e))
+        assertTrue(GoogleTtsBackend.shouldRetryWithNeutralPitch(e))
     }
 
     @Test
     fun `shouldRetryWithNeutralPitch returns false for INVALID_ARGUMENT with a different message`() {
         val e = TtsApiException(400, "INVALID_ARGUMENT", "Some other invalid argument error")
-
-        assertTrue(!TTSService.shouldRetryWithNeutralPitch(e))
+        assertTrue(!GoogleTtsBackend.shouldRetryWithNeutralPitch(e))
     }
 
     @Test
     fun `shouldRetryWithNeutralPitch returns false for a non-INVALID_ARGUMENT code`() {
         val e = TtsApiException(503, "UNAVAILABLE", "This voice does not support pitch parameters at this time.")
+        assertTrue(!GoogleTtsBackend.shouldRetryWithNeutralPitch(e))
+    }
 
-        assertTrue(!TTSService.shouldRetryWithNeutralPitch(e))
+    @Test
+    fun `TTSService delegates synthesis and voice refresh to injected backend`() {
+        val originalSettingsFile = ConfigService.settingsFile
+        val originalVoices = ConfigService.userSettings.backendVoices.toMutableMap()
+        val tempFile = kotlin.io.path.createTempFile("tts-service-test", ".json").toFile()
+        tempFile.delete()
+        ConfigService.settingsFile = tempFile
+        ConfigService.userSettings.backendVoices.clear()
+        try {
+            var voices = listOf<Voice>()
+            var lastRequest: SynthesisRequest? = null
+            val fakeBackend =
+                object : TtsBackend {
+                    override val id: TtsBackendId = TtsBackendId.PIPER
+                    override val supportsPitch: Boolean = false
+
+                    override fun listVoices(): List<Voice> = voices
+
+                    override fun synthesize(request: SynthesisRequest): SynthesizedAudio {
+                        lastRequest = request
+                        return SynthesizedAudio(byteArrayOf(1, 2, 3, 4), 22050)
+                    }
+                }
+
+            val service = TTSService(fakeBackend)
+            assertEquals(TtsBackendId.PIPER, service.backendId)
+            assertEquals(false, service.supportsPitch)
+            assertEquals("", service.voiceName)
+
+            voices = listOf(voice("id_ID-news_tts-medium", listOf("id-ID")))
+            service.refreshVoices()
+            assertEquals("id-ID", service.languageCode)
+            assertEquals("id_ID-news_tts-medium", service.voiceName)
+
+            val audio = service.synthesize("halo")
+            assertEquals(22050, audio.sampleRateHz)
+            assertEquals(listOf<Byte>(1, 2, 3, 4), audio.pcmBytes.toList())
+            assertEquals("halo", lastRequest?.text)
+            assertEquals("id_ID-news_tts-medium", lastRequest?.voiceName)
+        } finally {
+            ConfigService.userSettings.backendVoices.clear()
+            ConfigService.userSettings.backendVoices.putAll(originalVoices)
+            ConfigService.settingsFile = originalSettingsFile
+            tempFile.delete()
+        }
     }
 }

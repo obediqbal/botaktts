@@ -52,6 +52,14 @@ object ConfigService {
      */
     internal var settingsFile = File(appDataDir, "settings.json")
 
+    /**
+     * Root directory where the optional local Piper runtime and voice models are stored.
+     *
+     * Kept outside the application bundle so the distributable stays small until the user chooses
+     * to download Piper from the settings window. Visibility is `internal var` for tests.
+     */
+    internal var piperDir = File(appDataDir, "piper")
+
     /** The loaded Typesafe (HOCON) reference configuration from `application.conf`. */
     val config = ConfigFactory.load()
 
@@ -62,12 +70,15 @@ object ConfigService {
      * User-editable TTS settings persisted across application restarts.
      *
      * @property languageCode BCP-47 language code used for voice selection (e.g. `"en-US"`).
-     * @property voiceName The Google Cloud TTS voice name (e.g. `"en-US-Wavenet-D"`).
+     * @property voiceName The active voice name (e.g. `"en-US-Wavenet-D"`).
      * @property pitch Voice pitch adjustment, in the range `-20.0..20.0`.
      * @property speed Speaking rate multiplier, in the range `0.25..4.0`.
      * @property volume Linear volume gain applied during playback, in the range `0.0..2.0`.
      * @property subtitlesEnabled Whether the local subtitle page for OBS browser sources is served.
      *   Defaults to `false`.
+     * @property backend Selected speech synthesis backend. Defaults to [TtsBackendId.GOOGLE].
+     * @property backendVoices Last selected language and voice keyed by [TtsBackendId.name] so
+     *   switching backends restores each backend's previous voice choice.
      */
     data class UserSettings(
         var languageCode: String,
@@ -76,6 +87,8 @@ object ConfigService {
         var speed: Double,
         var volume: Float,
         var subtitlesEnabled: Boolean = false,
+        var backend: TtsBackendId = TtsBackendId.GOOGLE,
+        var backendVoices: MutableMap<String, VoiceSelection> = mutableMapOf(),
     )
 
     /**
@@ -147,6 +160,21 @@ object ConfigService {
             return asBoolean()
         }
 
+        val backend =
+            optional("backend")?.let { TtsBackendId.fromNameOrDefault(it.string("backend")) }
+                ?: TtsBackendId.GOOGLE
+        val backendVoices = mutableMapOf<String, VoiceSelection>()
+        optional("backendVoices")?.let { node ->
+            require(node.isObject) { "Settings field 'backendVoices' must be an object" }
+            node.properties().forEach { (key, value) ->
+                val lang = value.get("languageCode")?.takeIf { it.isTextual }?.asText()
+                val voice = value.get("voiceName")?.takeIf { it.isTextual }?.asText()
+                if (lang != null && voice != null) {
+                    backendVoices[key] = VoiceSelection(languageCode = lang, voiceName = voice)
+                }
+            }
+        }
+
         return UserSettings(
             languageCode = required("languageCode").string("languageCode"),
             voiceName = required("voiceName").string("voiceName"),
@@ -157,6 +185,8 @@ object ConfigService {
                 optional("subtitlesEnabled")?.boolean("subtitlesEnabled")
                     ?: optional("subtitleWindowEnabled")?.boolean("subtitleWindowEnabled")
                     ?: false,
+            backend = backend,
+            backendVoices = backendVoices,
         )
     }
 

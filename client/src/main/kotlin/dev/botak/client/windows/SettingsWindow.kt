@@ -6,7 +6,10 @@ import dev.botak.client.Theme
 import dev.botak.client.TtsProvider
 import dev.botak.core.services.AudioStreamService
 import dev.botak.core.services.ConfigService
+import dev.botak.core.services.PiperManager
+import dev.botak.core.services.PiperVoiceInfo
 import dev.botak.core.services.TTSService
+import dev.botak.core.services.TtsBackendId
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -35,6 +38,7 @@ import javax.swing.JFrame
 import javax.swing.JLabel
 import javax.swing.JList
 import javax.swing.JPanel
+import javax.swing.JProgressBar
 import javax.swing.JScrollPane
 import javax.swing.JSeparator
 import javax.swing.JSlider
@@ -56,6 +60,9 @@ private const val VOLUME_STEP = 0.05f
 
 /** Width of the settings content in pixels, including its padding. */
 private const val CONTENT_WIDTH = 432
+
+/** Sentinel value in the Piper catalog language filter meaning "show all languages". */
+private const val ALL_LANGUAGES = "ALL"
 
 /**
  * What the settings window needs to show and control the OBS subtitle page.
@@ -83,30 +90,35 @@ interface SubtitleControl {
 /**
  * Settings window for the BotakTTS application.
  *
- * Lets the user choose a language and voice (fetched from the TTS service) and adjust speed, pitch
- * and volume via sliders. Each control updates the underlying service and persists the change to
- * user settings. A preview section synthesizes and plays back arbitrary text through the system
- * speakers, and a subtitles section switches the OBS browser-source page on or off and shows its
- * address.
+ * Lets the user switch between speech synthesis backends (Google Cloud or local Piper), manage
+ * on-demand Piper runtime and voice model downloads, choose a language and voice, and adjust speed,
+ * pitch and volume via sliders. A preview section synthesizes and plays back arbitrary text through
+ * the system speakers, and a subtitles section switches the OBS browser-source page on or off and
+ * shows its address.
  *
- * The voice controls are disabled until the TTS service is available; if it cannot be reached the
- * reason is shown and loading is retried the next time the window is opened.
+ * The backend selector stays enabled even if the active backend fails to connect, so the user can
+ * always switch away from an unreachable service.
  *
  * All members must be used on the event dispatch thread.
  *
- * @param scope Scope for the loading and preview coroutines; its dispatcher must be the event
+ * @param scope Scope for loading, download and preview coroutines; its dispatcher must be the event
  *   dispatch thread.
- * @param ttsProvider Supplies the service used for voice listing, selection and preview synthesis.
+ * @param ttsProvider Supplies and switches the service used for voice listing, selection and
+ *   preview synthesis.
  * @param audioStreamService Service used to play preview audio and adjust volume.
  * @param subtitles Control over the OBS subtitle page.
+ * @param piperManager Manages local Piper runtime and voice model downloads.
  */
 class SettingsWindow(
     private val scope: CoroutineScope,
     private val ttsProvider: TtsProvider,
     private val audioStreamService: AudioStreamService,
     private val subtitles: SubtitleControl,
+    private val piperManager: PiperManager = PiperManager(),
 ) {
     private val frame = JFrame("Botak TTS Settings")
+    private val contentPanel = JPanel(GridBagLayout())
+    private val backendBox = JComboBox(TtsBackendId.entries.toTypedArray())
     private val languageBox = JComboBox<String>()
     private val voiceBox = JComboBox<String>()
     private val speedLabel = JLabel()
@@ -115,6 +127,19 @@ class SettingsWindow(
     private val pitchSlider = JSlider((-20.0 / PITCH_STEP).roundToInt(), (20.0 / PITCH_STEP).roundToInt())
     private val volumeLabel = JLabel()
     private val volumeSlider = JSlider(0, (2.0f / VOLUME_STEP).roundToInt())
+
+    // Piper on-demand download controls (visible only when Piper backend is selected).
+    private val piperPanel = JPanel(GridBagLayout())
+    private val piperRuntimeLabel = JLabel()
+    private val piperRuntimeButton = JButton("Install runtime")
+    private val piperLanguageFilterBox = JComboBox<String>()
+    private val piperCatalogBox = JComboBox<PiperVoiceInfo>()
+    private val piperDownloadVoiceButton = JButton("Download")
+    private val piperDeleteVoiceButton = JButton("Delete")
+    private val piperRefreshCatalogButton = JButton("Refresh")
+    private val piperProgressBar = JProgressBar(0, 100)
+    private val piperHintLabel = JLabel(" ")
+
     private val previewArea =
         JTextArea(
             "Movies, oh my gosh, I just just absolutely love them. They're like time machines taking you to " +
@@ -135,30 +160,41 @@ class SettingsWindow(
     /** `true` while controls are being populated, so their listeners ignore the changes. */
     private var populating = false
     private var loadJob: Job? = null
+    private var piperJob: Job? = null
+    private var piperCatalog: List<PiperVoiceInfo> = emptyList()
+    private var installedPiperKeys: Set<String> = emptySet()
 
     init {
         frame.defaultCloseOperation = WindowConstants.HIDE_ON_CLOSE
         frame.iconImages = listOf(SpeakerIcon.image(16), SpeakerIcon.image(32), SpeakerIcon.image(64))
         frame.isResizable = false
-        val content = buildContent()
+        buildContent()
         wireControls()
         showInitialValues()
-        // Fix the content width so long voice names or messages cannot stretch the window. This is
-        // done once every label has its text, so the measured height accounts for all of them.
-        content.preferredSize = Dimension(CONTENT_WIDTH, content.preferredSize.height)
-        frame.contentPane = content
-        frame.pack()
+        frame.contentPane = contentPanel
+        updatePiperPanelVisibility(ConfigService.userSettings.backend)
         frame.setLocationRelativeTo(null)
     }
 
     /**
-     * Shows the window and brings it to the front. Loads the voice list if it is not loaded yet
-     * and refreshes the subtitles section.
+     * Shows the window and brings it to the front. Loads the voice list if it is not loaded yet,
+     * refreshes the Piper download panel when Piper is active, and refreshes the subtitles section.
      */
     fun show() {
         refreshSubtitles()
+        val activeBackend = ConfigService.userSettings.backend
+        populating = true
+        try {
+            backendBox.selectedItem = activeBackend
+        } finally {
+            populating = false
+        }
+        updatePiperPanelVisibility(activeBackend)
         if (ttsService == null && loadJob?.isActive != true) {
             loadVoices()
+        }
+        if (activeBackend == TtsBackendId.PIPER && piperCatalog.isEmpty() && piperJob?.isActive != true) {
+            loadPiperCatalog()
         }
         frame.isVisible = true
         frame.toFront()
@@ -193,13 +229,14 @@ class SettingsWindow(
 
     /** Releases the window. The instance must not be used afterwards. */
     fun dispose() {
+        piperJob?.cancel()
+        loadJob?.cancel()
         frame.dispose()
     }
 
     /** Lays out all sections top to bottom in a single column. */
-    private fun buildContent(): JPanel {
-        val panel = JPanel(GridBagLayout())
-        panel.border = BorderFactory.createEmptyBorder(16, 16, 16, 16)
+    private fun buildContent() {
+        contentPanel.border = BorderFactory.createEmptyBorder(16, 16, 16, 16)
         val constraints =
             GridBagConstraints().apply {
                 gridx = 0
@@ -213,10 +250,16 @@ class SettingsWindow(
             top: Int,
         ) {
             constraints.insets = Insets(top, 0, 0, 0)
-            panel.add(component, constraints)
+            contentPanel.add(component, constraints)
         }
 
         add(heading("Voice"), 0)
+        add(JLabel("Backend"), 10)
+        add(backendBox, 4)
+
+        buildPiperPanel()
+        add(piperPanel, 10)
+
         add(JLabel("Language"), 10)
         add(languageBox, 4)
         add(JLabel("Voice"), 10)
@@ -248,9 +291,61 @@ class SettingsWindow(
         add(subtitleHintLabel, 6)
 
         languageBox.renderer = LanguageRenderer()
+        piperLanguageFilterBox.renderer = PiperLanguageFilterRenderer()
+        piperCatalogBox.renderer = PiperVoiceRenderer()
         statusLabel.font = statusLabel.font.deriveFont(12f)
         statusLabel.foreground = Theme.muted
-        return panel
+    }
+
+    /** Builds the collapsible Piper download and model management panel. */
+    private fun buildPiperPanel() {
+        piperPanel.border =
+            BorderFactory.createCompoundBorder(
+                BorderFactory.createTitledBorder("Piper downloads"),
+                BorderFactory.createEmptyBorder(6, 8, 8, 8),
+            )
+        val c =
+            GridBagConstraints().apply {
+                gridx = 0
+                weightx = 1.0
+                fill = GridBagConstraints.HORIZONTAL
+                anchor = GridBagConstraints.NORTHWEST
+            }
+
+        fun addRow(
+            component: Component,
+            top: Int,
+        ) {
+            c.insets = Insets(top, 0, 0, 0)
+            piperPanel.add(component, c)
+        }
+
+        val runtimeRow = JPanel(BorderLayout(8, 0))
+        runtimeRow.add(piperRuntimeLabel, BorderLayout.CENTER)
+        runtimeRow.add(piperRuntimeButton, BorderLayout.EAST)
+        addRow(runtimeRow, 0)
+
+        addRow(JLabel("Model language"), 8)
+        addRow(piperLanguageFilterBox, 4)
+        addRow(JLabel("Voice model"), 8)
+        addRow(piperCatalogBox, 4)
+
+        val voiceActions = JPanel(FlowLayout(FlowLayout.TRAILING, 6, 0))
+        voiceActions.add(piperRefreshCatalogButton)
+        voiceActions.add(piperDeleteVoiceButton)
+        voiceActions.add(piperDownloadVoiceButton)
+        addRow(voiceActions, 6)
+
+        piperProgressBar.isStringPainted = true
+        piperProgressBar.isVisible = false
+        addRow(piperProgressBar, 6)
+
+        piperHintLabel.font = piperHintLabel.font.deriveFont(12f)
+        piperHintLabel.foreground = Theme.muted
+        addRow(piperHintLabel, 4)
+
+        refreshPiperRuntimeStatus()
+        updatePiperVoiceButtons()
     }
 
     /** Creates a section heading label. */
@@ -267,6 +362,12 @@ class SettingsWindow(
 
     /** Attaches the listeners that apply and persist each control's value. */
     private fun wireControls() {
+        backendBox.addActionListener {
+            val selected = backendBox.selectedItem as? TtsBackendId
+            if (!populating && selected != null) {
+                switchBackend(selected)
+            }
+        }
         languageBox.addActionListener {
             val service = ttsService
             val language = languageBox.selectedItem as String?
@@ -308,6 +409,21 @@ class SettingsWindow(
                 }
             }
         }
+        piperRuntimeButton.addActionListener { downloadPiperRuntime() }
+        piperLanguageFilterBox.addActionListener {
+            if (!populating) {
+                applyPiperCatalogFilter()
+            }
+        }
+        piperCatalogBox.addActionListener {
+            if (!populating) {
+                updatePiperVoiceButtons(busy = false)
+            }
+        }
+        piperRefreshCatalogButton.addActionListener { loadPiperCatalog(forceRefresh = true) }
+        piperDownloadVoiceButton.addActionListener { downloadSelectedPiperVoice() }
+        piperDeleteVoiceButton.addActionListener { deleteSelectedPiperVoice() }
+
         previewButton.addActionListener { playPreview() }
         subtitlesCheckBox.addActionListener {
             if (!populating) {
@@ -321,14 +437,15 @@ class SettingsWindow(
     }
 
     /**
-     * Shows the persisted speed, pitch and volume before the TTS service is available, and
-     * disables the controls that need the service.
+     * Shows the persisted backend, speed, pitch and volume before the TTS service is available,
+     * and disables the controls that need the service.
      */
     private fun showInitialValues() {
         val settings = ConfigService.userSettings
         val volume = audioStreamService.volumeFactor
         populating = true
         try {
+            backendBox.selectedItem = settings.backend
             speedSlider.value = (settings.speed / SPEED_STEP).roundToInt()
             pitchSlider.value = (settings.pitch / PITCH_STEP).roundToInt()
             volumeSlider.value = (volume / VOLUME_STEP).roundToInt()
@@ -338,7 +455,52 @@ class SettingsWindow(
         updateSpeedLabel(settings.speed)
         updatePitchLabel(settings.pitch)
         updateVolumeLabel(volume)
-        setVoiceControlsEnabled(false)
+        setVoiceControlsEnabled(false, supportsPitch = true)
+    }
+
+    /** Shows or hides the Piper downloads section and packs the window to fit cleanly. */
+    private fun updatePiperPanelVisibility(backendId: TtsBackendId) {
+        val showPiper = backendId == TtsBackendId.PIPER
+        if (showPiper) {
+            refreshPiperRuntimeStatus()
+            refreshInstalledPiperKeys()
+        }
+        piperPanel.isVisible = showPiper
+        resizeFrame()
+    }
+
+    /** Recomputes the window height for the fixed [CONTENT_WIDTH] after toggling sections. */
+    private fun resizeFrame() {
+        contentPanel.preferredSize = null
+        val measured = contentPanel.preferredSize
+        contentPanel.preferredSize = Dimension(CONTENT_WIDTH, measured.height)
+        frame.pack()
+    }
+
+    /** Switches the active backend via [ttsProvider] and reloads voice controls. */
+    private fun switchBackend(backendId: TtsBackendId) {
+        loadJob?.cancel()
+        ttsService = null
+        setVoiceControlsEnabled(false, supportsPitch = backendId == TtsBackendId.GOOGLE)
+        updatePiperPanelVisibility(backendId)
+
+        loadJob =
+            scope.launch {
+                statusLabel.foreground = Theme.muted
+                statusLabel.text = "Switching to ${backendId.displayName}…"
+                try {
+                    val service = ttsProvider.switchBackend(backendId)
+                    applyLoadedService(service)
+                    if (backendId == TtsBackendId.PIPER && piperCatalog.isEmpty() && piperJob?.isActive != true) {
+                        loadPiperCatalog()
+                    }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    LOGGER.warn("Failed to switch backend to $backendId", e)
+                    showError("Couldn't switch to ${backendId.displayName}: ${e.message ?: e.javaClass.simpleName}")
+                }
+            }
     }
 
     /** Formats and displays [speed] on the speed slider label. */
@@ -367,20 +529,7 @@ class SettingsWindow(
                 statusLabel.text = "Loading voices…"
                 try {
                     val service = ttsProvider.get()
-                    val languages =
-                        withContext(Dispatchers.IO) {
-                            service.getLanguages().sortedBy { displayName(it) }
-                        }
-                    populating = true
-                    try {
-                        setItems(languageBox, languages, service.languageCode)
-                        setItems(voiceBox, service.fetchListVoiceNames(service.languageCode), service.voiceName)
-                    } finally {
-                        populating = false
-                    }
-                    ttsService = service
-                    setVoiceControlsEnabled(true)
-                    clearStatus()
+                    applyLoadedService(service)
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Exception) {
@@ -388,6 +537,261 @@ class SettingsWindow(
                     showError("Couldn't load voices: ${e.message ?: e.javaClass.simpleName}")
                 }
             }
+    }
+
+    /** Populates language, voice, and capability state from [service]. */
+    private suspend fun applyLoadedService(service: TTSService) {
+        val languages =
+            withContext(Dispatchers.IO) {
+                service.getLanguages().sortedBy { displayName(it) }
+            }
+        val voices =
+            withContext(Dispatchers.IO) {
+                if (service.languageCode.isNotBlank()) service.fetchListVoiceNames(service.languageCode) else emptyList()
+            }
+        populating = true
+        try {
+            backendBox.selectedItem = service.backendId
+            setItems(languageBox, languages, service.languageCode.takeIf { it.isNotBlank() })
+            setItems(voiceBox, voices, service.voiceName.takeIf { it.isNotBlank() })
+        } finally {
+            populating = false
+        }
+        ttsService = service
+        val hasVoices = languages.isNotEmpty()
+        setVoiceControlsEnabled(hasVoices, supportsPitch = service.supportsPitch)
+        speedSlider.isEnabled = true
+        if (!hasVoices && service.backendId == TtsBackendId.PIPER) {
+            statusLabel.foreground = Theme.muted
+            statusLabel.text = "Download the Piper runtime and a voice model above."
+        } else {
+            clearStatus()
+        }
+    }
+
+    /** Refreshes the runtime status label and button text from local disk. */
+    private fun refreshPiperRuntimeStatus() {
+        val installed = piperManager.isRuntimeInstalled()
+        piperRuntimeLabel.text = if (installed) "Runtime: Installed (piper1-gpl)" else "Runtime: Not installed (needs Python 3)"
+        piperRuntimeLabel.foreground = if (installed) Theme.muted else Theme.error
+        piperRuntimeButton.text = if (installed) "Update runtime" else "Install runtime"
+    }
+
+    /** Refreshes the set of locally installed Piper voice keys and updates buttons. */
+    private fun refreshInstalledPiperKeys() {
+        installedPiperKeys = piperManager.listInstalledVoices().map { it.key }.toSet()
+        piperCatalogBox.repaint()
+        updatePiperVoiceButtons(busy = piperJob?.isActive == true)
+    }
+
+    /** Fetches the remote Piper voice catalog and populates the language/voice selectors. */
+    private fun loadPiperCatalog(forceRefresh: Boolean = false) {
+        piperJob?.cancel()
+        piperJob =
+            scope.launch {
+                setPiperBusy(true, indeterminate = true, message = "Loading Piper voice catalog…")
+                try {
+                    val catalog = piperManager.fetchVoiceCatalog(forceRefresh = forceRefresh)
+                    installedPiperKeys = withContext(Dispatchers.IO) { piperManager.listInstalledVoices().map { it.key }.toSet() }
+                    piperCatalog = catalog
+                    val languages =
+                        listOf(ALL_LANGUAGES) + catalog.map { it.languageCode }.distinct().sortedBy { displayName(it) }
+                    val preferredFilter =
+                        if (languages.contains(ConfigService.userSettings.languageCode)) {
+                            ConfigService.userSettings.languageCode
+                        } else {
+                            ALL_LANGUAGES
+                        }
+                    setItems(piperLanguageFilterBox, languages, preferredFilter)
+                    applyPiperCatalogFilter()
+                    setPiperHint("Select a voice model to download.", Theme.muted)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    LOGGER.warn("Failed to load Piper voice catalog", e)
+                    setPiperHint("Couldn't load catalog: ${e.message ?: e.javaClass.simpleName}", Theme.error)
+                } finally {
+                    setPiperBusy(false)
+                }
+            }
+    }
+
+    /** Filters [piperCatalog] by the currently selected language filter. */
+    private fun applyPiperCatalogFilter() {
+        val filter = piperLanguageFilterBox.selectedItem as? String ?: ALL_LANGUAGES
+        val filtered =
+            if (filter == ALL_LANGUAGES) {
+                piperCatalog
+            } else {
+                piperCatalog.filter { it.languageCode == filter }
+            }
+        val wasPopulating = populating
+        populating = true
+        try {
+            piperCatalogBox.model = DefaultComboBoxModel(filtered.toTypedArray())
+            val selected =
+                filtered.firstOrNull { it.key == ttsService?.voiceName }
+                    ?: filtered.firstOrNull { it.key in installedPiperKeys }
+                    ?: filtered.firstOrNull()
+            piperCatalogBox.selectedItem = selected
+        } finally {
+            populating = wasPopulating
+        }
+        updatePiperVoiceButtons(busy = piperJob?.isActive == true)
+    }
+
+    /** Enables/disables the download and delete buttons for the selected Piper catalog entry. */
+    private fun updatePiperVoiceButtons(busy: Boolean = false) {
+        val selected = piperCatalogBox.selectedItem as? PiperVoiceInfo
+        val installed = selected != null && selected.key in installedPiperKeys
+        piperDownloadVoiceButton.isEnabled = !busy && selected != null && !installed
+        piperDownloadVoiceButton.text = if (installed) "Installed" else "Download"
+        piperDeleteVoiceButton.isEnabled = !busy && installed
+    }
+
+    /** Installs or updates `piper-tts` (`OHF-Voice/piper1-gpl`) in the local venv. */
+    private fun downloadPiperRuntime() {
+        if (piperJob?.isActive == true) return
+        piperJob =
+            scope.launch {
+                setPiperBusy(true, indeterminate = true, message = "Installing Piper runtime…")
+                try {
+                    piperManager.installRuntime { status ->
+                        javax.swing.SwingUtilities.invokeLater {
+                            piperProgressBar.isIndeterminate = true
+                            piperProgressBar.string = "Working…"
+                            setPiperHint(status, Theme.muted)
+                        }
+                    }
+                    refreshPiperRuntimeStatus()
+                    setPiperHint("Piper runtime (piper1-gpl) installed.", Theme.muted)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    LOGGER.warn("Failed to install Piper runtime", e)
+                    setPiperHint("Runtime install failed: ${e.message ?: e.javaClass.simpleName}", Theme.error)
+                } finally {
+                    setPiperBusy(false)
+                }
+            }
+    }
+
+    /** Downloads the currently selected Piper voice model and refreshes the active service. */
+    private fun downloadSelectedPiperVoice() {
+        val selected = piperCatalogBox.selectedItem as? PiperVoiceInfo ?: return
+        if (piperJob?.isActive == true) return
+        piperJob =
+            scope.launch {
+                setPiperBusy(true, indeterminate = selected.sizeBytes <= 0L, message = "Downloading ${selected.key}…")
+                try {
+                    piperManager.downloadVoice(selected) { downloaded, total ->
+                        javax.swing.SwingUtilities.invokeLater {
+                            updatePiperProgress(downloaded, total, "Downloading ${selected.key}…")
+                        }
+                    }
+                    refreshInstalledPiperKeys()
+                    reloadActivePiperService(selectVoiceKey = selected.key, languageCode = selected.languageCode)
+                    setPiperHint("Downloaded ${selected.key}.", Theme.muted)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    LOGGER.warn("Failed to download Piper voice ${selected.key}", e)
+                    setPiperHint("Download failed: ${e.message ?: e.javaClass.simpleName}", Theme.error)
+                } finally {
+                    setPiperBusy(false)
+                }
+            }
+    }
+
+    /** Deletes the currently selected Piper voice model from local disk. */
+    private fun deleteSelectedPiperVoice() {
+        val selected = piperCatalogBox.selectedItem as? PiperVoiceInfo ?: return
+        if (piperJob?.isActive == true) return
+        piperJob =
+            scope.launch {
+                try {
+                    withContext(Dispatchers.IO) { piperManager.deleteVoice(selected.key) }
+                    refreshInstalledPiperKeys()
+                    reloadActivePiperService(selectVoiceKey = null, languageCode = null)
+                    setPiperHint("Deleted ${selected.key}.", Theme.muted)
+                } catch (e: Exception) {
+                    LOGGER.warn("Failed to delete Piper voice ${selected.key}", e)
+                    setPiperHint("Delete failed: ${e.message ?: e.javaClass.simpleName}", Theme.error)
+                } finally {
+                    updatePiperVoiceButtons(busy = false)
+                }
+            }
+    }
+
+    /** Reloads the active [TTSService] voice cache when Piper is selected. */
+    private suspend fun reloadActivePiperService(
+        selectVoiceKey: String?,
+        languageCode: String?,
+    ) {
+        val service = ttsService ?: ttsProvider.get()
+        if (service.backendId != TtsBackendId.PIPER) return
+        withContext(Dispatchers.IO) {
+            service.refreshVoices()
+            if (selectVoiceKey != null && languageCode != null) {
+                service.selectVoice(languageCode, selectVoiceKey)
+            }
+        }
+        applyLoadedService(service)
+    }
+
+    /** Updates the progress bar during a Piper runtime or voice download. */
+    private fun updatePiperProgress(
+        downloaded: Long,
+        total: Long,
+        prefix: String,
+    ) {
+        if (total > 0L) {
+            val pct = ((downloaded * 100L) / total).toInt().coerceIn(0, 100)
+            piperProgressBar.isIndeterminate = false
+            piperProgressBar.value = pct
+            piperProgressBar.string = "$pct% (${formatSize(downloaded)} / ${formatSize(total)})"
+        } else {
+            piperProgressBar.isIndeterminate = true
+            piperProgressBar.string = formatSize(downloaded)
+        }
+        piperHintLabel.foreground = Theme.muted
+        piperHintLabel.text = prefix
+    }
+
+    /** Enables or disables Piper download controls and toggles progress bar visibility. */
+    private fun setPiperBusy(
+        busy: Boolean,
+        indeterminate: Boolean = false,
+        message: String? = null,
+    ) {
+        piperRuntimeButton.isEnabled = !busy
+        piperLanguageFilterBox.isEnabled = !busy
+        piperCatalogBox.isEnabled = !busy
+        piperRefreshCatalogButton.isEnabled = !busy
+        piperProgressBar.isVisible = busy
+        piperProgressBar.isIndeterminate = busy && indeterminate
+        if (busy) {
+            piperProgressBar.value = 0
+            piperProgressBar.string = if (indeterminate) "Working…" else "0%"
+            piperDownloadVoiceButton.isEnabled = false
+            piperDeleteVoiceButton.isEnabled = false
+            if (message != null) {
+                setPiperHint(message, Theme.muted)
+            }
+        } else {
+            updatePiperVoiceButtons(busy = false)
+        }
+        resizeFrame()
+    }
+
+    /** Updates the status hint inside the Piper downloads panel. */
+    private fun setPiperHint(
+        text: String,
+        color: java.awt.Color,
+    ) {
+        piperHintLabel.foreground = color
+        piperHintLabel.text = text
+        piperHintLabel.toolTipText = text
     }
 
     /**
@@ -425,9 +829,9 @@ class SettingsWindow(
                 if (ttsService == null && loadJob?.isActive != true) {
                     loadVoices()
                 }
-                val audio = withContext(Dispatchers.IO) { service.synthesizeSpeech(text) }
+                val audio = withContext(Dispatchers.IO) { service.synthesize(text) }
                 previewButton.text = "Playing…"
-                audioStreamService.streamToSpeakers(audio, service.sampleRateHz.toFloat())
+                audioStreamService.streamToSpeakers(audio.pcmBytes, audio.sampleRateHz.toFloat())
                 clearStatus()
             } catch (e: CancellationException) {
                 throw e
@@ -454,9 +858,19 @@ class SettingsWindow(
         statusLabel.toolTipText = message
     }
 
-    /** Enables or disables the controls that need the TTS service. */
-    private fun setVoiceControlsEnabled(enabled: Boolean) {
-        listOf(languageBox, voiceBox, speedSlider, pitchSlider).forEach { it.isEnabled = enabled }
+    /** Enables or disables the controls that need an active TTS service and voice list. */
+    private fun setVoiceControlsEnabled(
+        enabled: Boolean,
+        supportsPitch: Boolean,
+    ) {
+        listOf(languageBox, voiceBox, speedSlider).forEach { it.isEnabled = enabled }
+        pitchSlider.isEnabled = enabled && supportsPitch
+        pitchSlider.toolTipText =
+            if (!supportsPitch) {
+                "Pitch adjustment is not supported by the selected backend."
+            } else {
+                null
+            }
     }
 
     /** Replaces the items of [box] with [items] and selects [selected]. */
@@ -478,6 +892,9 @@ class SettingsWindow(
     /** Returns the human-readable name of the BCP-47 [languageCode], e.g. `Indonesian (Indonesia)`. */
     private fun displayName(languageCode: String): String = Locale.forLanguageTag(languageCode).displayName
 
+    /** Formats a byte count as a compact MB string for download labels. */
+    private fun formatSize(bytes: Long): String = "%.1f MB".format(Locale.ROOT, bytes / (1024.0 * 1024.0))
+
     /** Renders language codes in the language list by their human-readable names. */
     private inner class LanguageRenderer : DefaultListCellRenderer() {
         override fun getListCellRendererComponent(
@@ -494,5 +911,43 @@ class SettingsWindow(
                 isSelected,
                 cellHasFocus,
             )
+    }
+
+    /** Renders the Piper catalog language filter with an "All languages" entry. */
+    private inner class PiperLanguageFilterRenderer : DefaultListCellRenderer() {
+        override fun getListCellRendererComponent(
+            list: JList<*>?,
+            value: Any?,
+            index: Int,
+            isSelected: Boolean,
+            cellHasFocus: Boolean,
+        ): Component {
+            val label =
+                when (val code = value as? String) {
+                    null -> ""
+                    ALL_LANGUAGES -> "All languages"
+                    else -> displayName(code)
+                }
+            return super.getListCellRendererComponent(list, label, index, isSelected, cellHasFocus)
+        }
+    }
+
+    /** Renders remote Piper catalog entries with quality, size, and install state. */
+    private inner class PiperVoiceRenderer : DefaultListCellRenderer() {
+        override fun getListCellRendererComponent(
+            list: JList<*>?,
+            value: Any?,
+            index: Int,
+            isSelected: Boolean,
+            cellHasFocus: Boolean,
+        ): Component {
+            val label =
+                (value as? PiperVoiceInfo)?.let { info ->
+                    val installedSuffix = if (info.key in installedPiperKeys) " [Installed]" else ""
+                    val size = if (info.sizeBytes > 0) ", ${formatSize(info.sizeBytes)}" else ""
+                    "${info.name} (${info.quality}$size)$installedSuffix"
+                } ?: ""
+            return super.getListCellRendererComponent(list, label, index, isSelected, cellHasFocus)
+        }
     }
 }

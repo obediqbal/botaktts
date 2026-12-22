@@ -11,18 +11,7 @@ import java.util.Base64
 import java.util.concurrent.TimeUnit
 
 /**
- * A voice offered by the Google Cloud Text-to-Speech API.
- *
- * @property name The voice name used to select it for synthesis (e.g. `"id-ID-Chirp3-HD-Kore"`).
- * @property languageCodes The BCP-47 language codes the voice supports (e.g. `["id-ID"]`).
- */
-data class Voice(
-    val name: String,
-    val languageCodes: List<String>,
-)
-
-/**
- * Audio output settings sent with a synthesis request.
+ * Audio output settings sent with a Google Cloud synthesis request.
  *
  * @property pitch Pitch adjustment in semitones, in the range `-20.0..20.0`.
  * @property speakingRate Speaking rate multiplier, in the range `0.25..4.0` (`1.0` is normal speed).
@@ -41,23 +30,6 @@ data class AudioConfig(
         const val LINEAR16 = "LINEAR16"
     }
 }
-
-/**
- * Raised when the Google Cloud Text-to-Speech API returns a non-2xx response or a malformed 2xx
- * response (such as a synthesis response without `audioContent`).
- *
- * @property httpCode The HTTP status code of the response (e.g. `400`, or `200` when the body was
- *   missing required fields).
- * @property status The canonical Google API status name from the error body (e.g.
- *   `"INVALID_ARGUMENT"`), or `null` when the body carried none.
- * @param message The error message from the error body, or a generic `HTTP <code>` description
- *   when the body carried none.
- */
-class TtsApiException(
-    val httpCode: Int,
-    val status: String?,
-    message: String,
-) : RuntimeException(message)
 
 /**
  * Minimal client for the Google Cloud Text-to-Speech REST API (`v1`).

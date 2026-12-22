@@ -261,28 +261,38 @@ class ConfigServiceTest {
         ConfigService.userSettings.speed = expected.speed
         ConfigService.userSettings.volume = expected.volume
 
-        // reset the subtitle flag so the round-trip equality holds regardless of prior singleton state
+        // reset optional fields so round-trip equality holds regardless of prior singleton state
+        val originalBackend = ConfigService.userSettings.backend
+        val originalVoices = ConfigService.userSettings.backendVoices.toMutableMap()
         ConfigService.userSettings.subtitlesEnabled = false
+        ConfigService.userSettings.backend = TtsBackendId.GOOGLE
+        ConfigService.userSettings.backendVoices.clear()
 
-        ConfigService.saveUserSettings()
+        try {
+            ConfigService.saveUserSettings()
 
-        val file = ConfigService.settingsFile
-        assertTrue(file.exists(), "settings file should have been created by saveUserSettings")
+            val file = ConfigService.settingsFile
+            assertTrue(file.exists(), "settings file should have been created by saveUserSettings")
 
-        // the on-disk JSON should be valid and contain the expected field values
-        val rawJson = file.readText()
+            // the on-disk JSON should be valid and contain the expected field values
+            val rawJson = file.readText()
 
-        @Suppress("UNCHECKED_CAST")
-        val parsed: Map<String, Any?> = objectMapper.readValue(rawJson, Map::class.java) as Map<String, Any?>
-        assertEquals(expected.languageCode, parsed["languageCode"])
-        assertEquals(expected.voiceName, parsed["voiceName"])
-        assertEquals(expected.pitch, (parsed["pitch"] as Number).toDouble())
-        assertEquals(expected.speed, (parsed["speed"] as Number).toDouble())
-        assertEquals(expected.volume, (parsed["volume"] as Number).toFloat())
+            @Suppress("UNCHECKED_CAST")
+            val parsed: Map<String, Any?> = objectMapper.readValue(rawJson, Map::class.java) as Map<String, Any?>
+            assertEquals(expected.languageCode, parsed["languageCode"])
+            assertEquals(expected.voiceName, parsed["voiceName"])
+            assertEquals(expected.pitch, (parsed["pitch"] as Number).toDouble())
+            assertEquals(expected.speed, (parsed["speed"] as Number).toDouble())
+            assertEquals(expected.volume, (parsed["volume"] as Number).toFloat())
 
-        // loading should reconstruct an equal UserSettings
-        val reloaded = ConfigService.loadUserSettings()
-        assertEquals(expected, reloaded)
+            // loading should reconstruct an equal UserSettings
+            val reloaded = ConfigService.loadUserSettings()
+            assertEquals(expected, reloaded)
+        } finally {
+            ConfigService.userSettings.backend = originalBackend
+            ConfigService.userSettings.backendVoices.clear()
+            ConfigService.userSettings.backendVoices.putAll(originalVoices)
+        }
     }
 
     // ------------------------------------------------------------------
@@ -415,5 +425,40 @@ class ConfigServiceTest {
             """.trimIndent(),
         )
         assertEquals(false, ConfigService.loadUserSettings().subtitlesEnabled)
+    }
+
+    // ------------------------------------------------------------------
+    // Backend selection settings
+    // ------------------------------------------------------------------
+
+    /** Legacy settings JSON without backend fields defaults to Google Cloud and empty voice map. */
+    @Test
+    fun `settings json missing backend fields defaults to google`() {
+        ConfigService.settingsFile.writeText(
+            """{"languageCode":"id-ID","voiceName":"id-ID-Chirp3-HD-Kore","pitch":0.0,"speed":1.0,"volume":1.0}""",
+        )
+        val loaded = ConfigService.loadUserSettings()
+        assertEquals(TtsBackendId.GOOGLE, loaded.backend)
+        assertTrue(loaded.backendVoices.isEmpty())
+    }
+
+    /** Backend id and per-backend voice selections round-trip through save and load. */
+    @Test
+    fun `backend and backendVoices round-trip through save and load`() {
+        val originalBackend = ConfigService.userSettings.backend
+        val originalVoices = ConfigService.userSettings.backendVoices.toMutableMap()
+        try {
+            ConfigService.userSettings.backend = TtsBackendId.PIPER
+            ConfigService.userSettings.backendVoices["PIPER"] = VoiceSelection("id-ID", "id_ID-news_tts-medium")
+            ConfigService.saveUserSettings()
+
+            val reloaded = ConfigService.loadUserSettings()
+            assertEquals(TtsBackendId.PIPER, reloaded.backend)
+            assertEquals(VoiceSelection("id-ID", "id_ID-news_tts-medium"), reloaded.backendVoices["PIPER"])
+        } finally {
+            ConfigService.userSettings.backend = originalBackend
+            ConfigService.userSettings.backendVoices.clear()
+            ConfigService.userSettings.backendVoices.putAll(originalVoices)
+        }
     }
 }

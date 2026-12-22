@@ -229,12 +229,12 @@ class AppWindow(
                 showStatus("Synthesizing…", Theme.muted)
                 try {
                     val ttsService = ttsProvider.get()
-                    val speech = withContext(Dispatchers.IO) { ttsService.synthesizeSpeech(text) }
+                    val speech = withContext(Dispatchers.IO) { ttsService.synthesize(text) }
 
                     setBusy(StatusIconButton.State.PLAYING)
                     showStatus("Now playing: $text", Theme.muted)
                     appState.updateNowPlaying(text)
-                    audioStreamService.streamToVirtualAudio(speech, ttsService.sampleRateHz.toFloat())
+                    audioStreamService.streamToVirtualAudio(speech.pcmBytes, speech.sampleRateHz.toFloat())
                     showIdleStatus()
                 } catch (e: CancellationException) {
                     showIdleStatus()
