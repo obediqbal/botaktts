@@ -1,0 +1,27 @@
+Path for java installation '/usr/lib/jvm/openjdk-17' (Common Linux Locations) does not contain a java executable
+> Task :client:checkKotlinGradlePluginConfigurationErrors SKIPPED
+> Task :core:checkKotlinGradlePluginConfigurationErrors SKIPPED
+> Task :core:compileKotlin UP-TO-DATE
+> Task :core:compileJava NO-SOURCE
+> Task :core:processResources UP-TO-DATE
+> Task :core:classes UP-TO-DATE
+> Task :core:jar UP-TO-DATE
+> Task :client:generateVersionProperties
+> Task :client:processResources UP-TO-DATE
+> Task :client:compileKotlin
+> Task :client:compileJava NO-SOURCE
+> Task :client:classes UP-TO-DATE
+
+> Task :client:run
+19:18:34.963 [AWT-EventQueue-0] INFO dev.botak.core.services.ConfigService -- Loaded user settings from /home/rezapu/.config/botak-tts/settings.json
+19:18:36.168 [AWT-EventQueue-0] DEBUG dev.botak.client.windows.Tray -- System tray not supported
+19:18:36.195 [AWT-EventQueue-0] ERROR dev.botak.client.GlobalHotkeyListener -- Failed to load the global hotkey native library: /tmp/libJNativeHook-2.1.0.x86_64.so: libxkbcommon-x11.so.0: cannot open shared object file: No such file or directory
+19:18:36.278 [AWT-EventQueue-0] DEBUG dev.botak.client.AppWindow -- AppWindow gained focus
+19:18:36.278 [AWT-EventQueue-0] DEBUG dev.botak.client.AppWindow -- AppWindow lost focus
+19:18:36.279 [AWT-EventQueue-0] DEBUG dev.botak.client.AppWindow -- AppWindow gained focus
+19:18:36.309 [DefaultDispatcher-worker-3] DEBUG dev.botak.core.services.TTSService -- Fetching all voices from Google Cloud...
+19:18:39.307 [DefaultDispatcher-worker-3] DEBUG dev.botak.core.services.TTSService -- Using cached all voices for Google Cloud
+19:18:39.349 [AWT-EventQueue-0] DEBUG dev.botak.client.AppWindow -- AppWindow lost focus
+19:18:39.352 [AWT-EventQueue-0] DEBUG dev.botak.client.AppWindow -- AppWindow gained focus
+19:18:39.353 [AWT-EventQueue-0] DEBUG dev.botak.client.AppWindow -- AppWindow lost focus
+19:18:39.366 [DefaultDispatcher-worker-3] DEBUG dev.botak.core.services.TTSService -- Using cached all voices for Google Cloud
