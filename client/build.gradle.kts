@@ -235,3 +235,35 @@ registerNsisTask("createInstaller", "installer.nsi", "Setup")
 
 // Create portable (self-extracting, no installation) executable task
 registerNsisTask("createPortable", "portable.nsi", "Portable")
+
+tasks.register("createEnigmaPortable") {
+    group = "distribution"
+    description = "Builds an experimental Windows x64 portable EXE with Enigma Virtual Box."
+    dependsOn("createDistributable")
+
+    val packerPath = providers.gradleProperty("enigmaConsole")
+    val script = rootProject.layout.projectDirectory.file("scripts/create-enigma-portable.ps1")
+    val output = distDir.map { it.file("BotakTTS-${project.version}-EnigmaPortable.exe") }
+    doLast {
+        check(System.getProperty("os.name").startsWith("Windows") && System.getProperty("os.arch") == "amd64") {
+            "createEnigmaPortable requires a Windows x64 JDK."
+        }
+        val args =
+            listOf(
+                "powershell.exe",
+                "-NoProfile",
+                "-NonInteractive",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-File",
+                script.asFile.absolutePath,
+                "-AppImage",
+                appImageDir.get().asFile.absolutePath,
+                "-OutputFile",
+                output.get().asFile.absolutePath,
+            )
+        exec {
+            commandLine(args + packerPath.orNull?.let { listOf("-EnigmaConsole", it) }.orEmpty())
+        }
+    }
+}
