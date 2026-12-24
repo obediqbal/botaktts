@@ -43,23 +43,24 @@ import javax.swing.JPasswordField
 import javax.swing.JProgressBar
 import javax.swing.JScrollPane
 import javax.swing.JSeparator
-import javax.swing.JSlider
 import javax.swing.JTextArea
 import javax.swing.JTextField
 import javax.swing.JToggleButton
 import javax.swing.WindowConstants
-import kotlin.math.roundToInt
 
 private val LOGGER = LoggerFactory.getLogger("dev.botak.client.windows.SettingsWindow")
 
-/** Size of one speed slider step; the slider covers `0.25..4.0`. */
-private const val SPEED_STEP = 0.05
+/** Speaking rate multiplier: `0.25..4.0`, typed to two decimals, slider in steps of `0.05`. */
+private val SPEED_RANGE = NumberRange(min = 0.25, max = 4.0, decimals = 2, sliderStep = 0.05)
 
-/** Size of one pitch slider step; the slider covers `-20.0..20.0`. */
-private const val PITCH_STEP = 0.5
+/** Pitch in semitones: `-20.0..20.0`, typed to one decimal, slider in steps of `0.5`. */
+private val PITCH_RANGE = NumberRange(min = -20.0, max = 20.0, decimals = 1, sliderStep = 0.5)
 
-/** Size of one volume slider step; the slider covers `0.0..2.0` (0%..200%). */
-private const val VOLUME_STEP = 0.05f
+/**
+ * Volume in percent: `0..200` (a gain of `0.0..2.0`), typed as whole percent, slider in steps
+ * of `5`.
+ */
+private val VOLUME_PERCENT_RANGE = NumberRange(min = 0.0, max = 200.0, decimals = 0, sliderStep = 5.0)
 
 /** Width of the settings content in pixels, including its padding. */
 private const val CONTENT_WIDTH = 432
@@ -95,7 +96,8 @@ interface SubtitleControl {
  *
  * Lets the user switch between speech synthesis backends (Google Cloud or local Piper), manage
  * on-demand Piper runtime and voice model downloads, choose a language and voice, and adjust speed,
- * pitch and volume via sliders. A preview section synthesizes and plays back arbitrary text through
+ * pitch and volume, each with a slider for quick changes and a number field for exact values. A
+ * preview section synthesizes and plays back arbitrary text through
  * the system speakers, and a subtitles section switches the OBS browser-source page on or off and
  * shows its address.
  *
@@ -124,12 +126,26 @@ class SettingsWindow(
     private val backendBox = JComboBox(TtsBackendId.entries.toTypedArray())
     private val languageBox = JComboBox<String>()
     private val voiceBox = JComboBox<String>()
-    private val speedLabel = JLabel()
-    private val speedSlider = JSlider((0.25 / SPEED_STEP).roundToInt(), (4.0 / SPEED_STEP).roundToInt())
-    private val pitchLabel = JLabel()
-    private val pitchSlider = JSlider((-20.0 / PITCH_STEP).roundToInt(), (20.0 / PITCH_STEP).roundToInt())
-    private val volumeLabel = JLabel()
-    private val volumeSlider = JSlider(0, (2.0f / VOLUME_STEP).roundToInt())
+    private val speedControl =
+        SliderNumberField(SPEED_RANGE, unit = "x") { speed, committed ->
+            if (committed) {
+                ttsService?.speed = speed
+            }
+        }
+    private val pitchControl =
+        SliderNumberField(PITCH_RANGE, unit = "st") { pitch, committed ->
+            if (committed) {
+                ttsService?.pitch = pitch
+            }
+        }
+    private val volumeControl =
+        SliderNumberField(VOLUME_PERCENT_RANGE, unit = "%") { percent, committed ->
+            // Volume is applied live while dragging, but only saved once the change is final.
+            audioStreamService.volumeFactor = (percent / 100.0).toFloat()
+            if (committed) {
+                audioStreamService.persistVolumeFactor()
+            }
+        }
 
     // Google Cloud BYOK API key controls (visible only when Google Cloud backend is selected).
     private val googlePanel = JPanel(GridBagLayout())
@@ -284,12 +300,12 @@ class SettingsWindow(
         add(languageBox, 4)
         add(JLabel("Voice"), 10)
         add(voiceBox, 4)
-        add(speedLabel, 14)
-        add(speedSlider, 2)
-        add(pitchLabel, 10)
-        add(pitchSlider, 2)
-        add(volumeLabel, 10)
-        add(volumeSlider, 2)
+        add(JLabel("Speed"), 14)
+        add(speedControl.component, 2)
+        add(JLabel("Pitch (semitones)"), 10)
+        add(pitchControl.component, 2)
+        add(JLabel("Volume"), 10)
+        add(volumeControl.component, 2)
         add(statusLabel, 6)
 
         add(JSeparator(), 10)
@@ -445,30 +461,6 @@ class SettingsWindow(
                 selectVoice(service, language, voice)
             }
         }
-        speedSlider.addChangeListener {
-            val speed = ((speedSlider.value * SPEED_STEP * 100).roundToInt() / 100.0).coerceIn(0.25, 4.0)
-            updateSpeedLabel(speed)
-            if (!populating && !speedSlider.valueIsAdjusting) {
-                ttsService?.speed = speed
-            }
-        }
-        pitchSlider.addChangeListener {
-            val pitch = (pitchSlider.value * PITCH_STEP).coerceIn(-20.0, 20.0)
-            updatePitchLabel(pitch)
-            if (!populating && !pitchSlider.valueIsAdjusting) {
-                ttsService?.pitch = pitch
-            }
-        }
-        volumeSlider.addChangeListener {
-            val volume = ((volumeSlider.value * VOLUME_STEP * 100).roundToInt() / 100f).coerceIn(0f, 2f)
-            updateVolumeLabel(volume)
-            if (!populating) {
-                audioStreamService.volumeFactor = volume
-                if (!volumeSlider.valueIsAdjusting) {
-                    audioStreamService.persistVolumeFactor()
-                }
-            }
-        }
         googleShowKeyToggle.addActionListener {
             val reveal = googleShowKeyToggle.isSelected
             googleApiKeyField.echoChar = if (reveal) 0.toChar() else googleApiKeyEchoChar
@@ -510,20 +502,16 @@ class SettingsWindow(
      */
     private fun showInitialValues() {
         val settings = ConfigService.userSettings
-        val volume = audioStreamService.volumeFactor
+        speedControl.value = settings.speed
+        pitchControl.value = settings.pitch
+        volumeControl.value = audioStreamService.volumeFactor * 100.0
         populating = true
         try {
             backendBox.selectedItem = settings.backend
             googleApiKeyField.text = settings.googleApiKey
-            speedSlider.value = (settings.speed / SPEED_STEP).roundToInt()
-            pitchSlider.value = (settings.pitch / PITCH_STEP).roundToInt()
-            volumeSlider.value = (volume / VOLUME_STEP).roundToInt()
         } finally {
             populating = false
         }
-        updateSpeedLabel(settings.speed)
-        updatePitchLabel(settings.pitch)
-        updateVolumeLabel(volume)
         setVoiceControlsEnabled(false, supportsPitch = true)
     }
 
@@ -607,21 +595,6 @@ class SettingsWindow(
             }
     }
 
-    /** Formats and displays [speed] on the speed slider label. */
-    private fun updateSpeedLabel(speed: Double) {
-        speedLabel.text = "Speed: %.2f".format(speed)
-    }
-
-    /** Formats and displays [pitch] on the pitch slider label. */
-    private fun updatePitchLabel(pitch: Double) {
-        pitchLabel.text = "Pitch: %.1f".format(pitch)
-    }
-
-    /** Formats and displays [volume] on the volume slider label. */
-    private fun updateVolumeLabel(volume: Float) {
-        volumeLabel.text = "Volume: ${(volume * 100).roundToInt()}%"
-    }
-
     /**
      * Loads the TTS service and fills the language and voice lists from it. On failure the reason
      * is shown on the status line and the voice controls stay disabled.
@@ -664,7 +637,7 @@ class SettingsWindow(
         ttsService = service
         val hasVoices = languages.isNotEmpty()
         setVoiceControlsEnabled(hasVoices, supportsPitch = service.supportsPitch)
-        speedSlider.isEnabled = true
+        speedControl.isEnabled = true
         if (!hasVoices && service.backendId == TtsBackendId.PIPER) {
             statusLabel.foreground = Theme.muted
             statusLabel.text = "Download the Piper runtime and a voice model above."
@@ -1000,9 +973,10 @@ class SettingsWindow(
         enabled: Boolean,
         supportsPitch: Boolean,
     ) {
-        listOf(languageBox, voiceBox, speedSlider).forEach { it.isEnabled = enabled }
-        pitchSlider.isEnabled = enabled && supportsPitch
-        pitchSlider.toolTipText =
+        listOf(languageBox, voiceBox).forEach { it.isEnabled = enabled }
+        speedControl.isEnabled = enabled
+        pitchControl.isEnabled = enabled && supportsPitch
+        pitchControl.toolTipText =
             if (!supportsPitch) {
                 "Pitch adjustment is not supported by the selected backend."
             } else {
