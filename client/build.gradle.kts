@@ -1,4 +1,5 @@
 import java.io.File
+import java.nio.file.Files
 
 plugins {
     application
@@ -108,6 +109,21 @@ val stagedLibsDir = packagingDir.map { it.dir("libs") }
 val appImageDir = packagingDir.map { it.dir("app/BotakTTSClient") }
 val distDir = layout.buildDirectory.dir("distributions")
 
+// Clear the flag before Gradle can remove a stale app image, which happens before task actions.
+val makeWindowsLauncherDeletable by tasks.registering {
+    onlyIf { System.getProperty("os.name").startsWith("Windows") }
+    doLast {
+        val launcher = appImageDir.get().file("BotakTTSClient.exe").asFile
+        if (launcher.isFile) {
+            Files.setAttribute(launcher.toPath(), "dos:readonly", false)
+        }
+    }
+}
+
+tasks.named("clean") {
+    dependsOn(makeWindowsLauncherDeletable)
+}
+
 // Home of the JDK 17 toolchain, whose jlink and jpackage tools build the distribution.
 val jdkHome =
     javaToolchains
@@ -150,7 +166,7 @@ val stageLibs by tasks.registering(Sync::class) {
 
 // Create the self-contained application folder (launcher + jars + bundled runtime).
 tasks.register("createDistributable") {
-    dependsOn(jlinkRuntime, stageLibs)
+    dependsOn(jlinkRuntime, stageLibs, makeWindowsLauncherDeletable)
     val versionValue = project.version.toString()
     val mainJarName = tasks.jar.flatMap { it.archiveFileName }
     inputs.property("version", versionValue)
