@@ -31,6 +31,12 @@
 3. **Start using TTS!**  
    Type your message, hit enter, and your message will be spoken through the virtual mic.
 
+## Experimental Windows portable build
+
+On Windows x64, install [Enigma Virtual Box](https://www.enigmaprotector.com/en/downloads.html) and run `.\gradlew.bat :client:createEnigmaPortable`. If Enigma is installed in a custom directory, pass `-PenigmaConsole` with the full path to `enigmavbconsole.exe`.
+
+The build writes `BotakTTS-<version>-EnigmaPortable.exe` to `client/build/distributions`. Keep that filename so the Windows launcher can find its embedded configuration. The NSIS portable build is also available through `:client:createPortable`.
+
 ## License
 
 MIT
