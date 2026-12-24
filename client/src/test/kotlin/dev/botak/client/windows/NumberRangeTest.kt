@@ -19,13 +19,15 @@ class NumberRangeTest {
     }
 
     @Test
-    fun `parse accepts decimal comma, whitespace, sign and trailing unit`() {
-        assertEquals(1.5, speed.parse(" 1,5 "))
-        assertEquals(1.5, speed.parse("1.5x"))
-        assertEquals(0.5, speed.parse(".5"))
-        assertEquals(2.0, pitch.parse("+2 st"))
-        assertEquals(-2.0, pitch.parse("−2"))
-        assertEquals(80.0, volume.parse("80 %"))
+    fun `parse accepts decimal comma, whitespace, sign and recognized trailing unit`() {
+        assertEquals(1.5, speed.parse(" 1,5 ", unit = "x"))
+        assertEquals(1.5, speed.parse("1.5x", unit = "x"))
+        assertEquals(1.5, speed.parse("1.5 X", unit = "x"))
+        assertEquals(0.5, speed.parse(".5", unit = "x"))
+        assertEquals(2.0, pitch.parse("+2 st", unit = "st"))
+        assertEquals(-2.0, pitch.parse("−2", unit = "st"))
+        assertEquals(80.0, volume.parse("80 %", unit = "%"))
+        assertEquals(80.0, volume.parse("80%", unit = "%"))
     }
 
     @Test
@@ -44,12 +46,20 @@ class NumberRangeTest {
     }
 
     @Test
-    fun `parse rejects text that is not a number`() {
+    fun `parse rejects text that is not a valid number with an optional recognized unit`() {
         assertNull(speed.parse(""))
         assertNull(speed.parse("   "))
         assertNull(speed.parse("fast"))
         assertNull(speed.parse("-"))
-        assertNull(speed.parse("x2"))
+        assertNull(speed.parse("x2", unit = "x"))
+        assertNull(speed.parse("1.2.5", unit = "x"))
+        assertNull(speed.parse("1,2,3", unit = "x"))
+        assertNull(volume.parse("1e2", unit = "%"))
+        assertNull(speed.parse("1.5e2", unit = "x"))
+        assertNull(speed.parse("1.5x"))
+        assertNull(speed.parse("1.5st", unit = "x"))
+        assertNull(volume.parse("50%%", unit = "%"))
+        assertNull(speed.parse("1 2", unit = "x"))
     }
 
     @Test
