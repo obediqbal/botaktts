@@ -387,6 +387,18 @@ class SettingsWindow(
     private fun buildContent() {
         buildProfileTab()
         buildGeneralTab()
+        tabbedPane.putClientProperty(
+            FlatClientProperties.TABBED_PANE_TAB_TYPE,
+            FlatClientProperties.TABBED_PANE_TAB_TYPE_CARD,
+        )
+        tabbedPane.putClientProperty(
+            FlatClientProperties.STYLE,
+            "cardTabSelectionHeight: 0; cardTabArc: 0; tabHeight: 26; " +
+                "tabInsets: 2,12,2,12; tabAreaInsets: 8,16,0,16; " +
+                "selectedBackground: \$Panel.background; foreground: #9e9e9e; " +
+                "selectedForeground: \$Label.foreground; hoverForeground: \$Label.foreground; " +
+                "focusColor: #00000000; showTabSeparators: false",
+        )
         tabbedPane.addTab("Profile", profileScrollPane)
         tabbedPane.addTab("General", generalScrollPane)
 
