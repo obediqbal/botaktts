@@ -13,15 +13,17 @@ import java.util.concurrent.TimeUnit
 /**
  * Audio output settings sent with a Google Cloud synthesis request.
  *
- * @property pitch Pitch adjustment in semitones, in the range `-20.0..20.0`.
- * @property speakingRate Speaking rate multiplier, in the range `0.25..4.0` (`1.0` is normal speed).
+ * @property pitch Pitch adjustment in semitones, in the range `-20.0..20.0`, or `null` to omit
+ *   `pitch` from the JSON request.
+ * @property speakingRate Speaking rate multiplier, in the range `0.25..4.0` (`1.0` is normal
+ *   speed), or `null` to omit `speakingRate` from the JSON request.
  * @property sampleRateHertz Sample rate of the synthesized audio in hertz (e.g. `24000`).
  * @property audioEncoding The API audio encoding name. Always `"LINEAR16"`, which the API returns
  *   as a WAV stream.
  */
 data class AudioConfig(
-    val pitch: Double,
-    val speakingRate: Double,
+    val pitch: Double?,
+    val speakingRate: Double?,
     val sampleRateHertz: Int,
     val audioEncoding: String = LINEAR16,
 ) {
@@ -115,12 +117,13 @@ internal class GoogleTtsClient(
             .putObject("voice")
             .put("languageCode", languageCode)
             .put("name", voiceName)
-        body
-            .putObject("audioConfig")
-            .put("audioEncoding", audioConfig.audioEncoding)
-            .put("pitch", audioConfig.pitch)
-            .put("speakingRate", audioConfig.speakingRate)
-            .put("sampleRateHertz", audioConfig.sampleRateHertz)
+        val configNode =
+            body
+                .putObject("audioConfig")
+                .put("audioEncoding", audioConfig.audioEncoding)
+                .put("sampleRateHertz", audioConfig.sampleRateHertz)
+        audioConfig.pitch?.let { configNode.put("pitch", it) }
+        audioConfig.speakingRate?.let { configNode.put("speakingRate", it) }
 
         val request =
             withApiKey("$baseUrl/v1/text:synthesize")

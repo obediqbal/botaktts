@@ -106,9 +106,13 @@ class TTSService(
     val backendId: TtsBackendId
         get() = backend.id
 
-    /** Whether the active backend honors [pitch]. */
-    val supportsPitch: Boolean
-        get() = backend.supportsPitch
+    /**
+     * Returns the synthesis parameter capabilities supported for [voiceName].
+     *
+     * @param voiceName Backend-specific voice identifier; defaults to the currently selected voice.
+     * @return [VoiceCapabilities] indicating whether speed and pitch adjustments are honored.
+     */
+    fun voiceCapabilities(voiceName: String = this.voiceName): VoiceCapabilities = backend.voiceCapabilities(voiceName)
 
     /** The BCP-47 language code of the currently selected voice, or empty if none is available. */
     @Volatile

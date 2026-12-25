@@ -10,6 +10,7 @@ import dev.botak.core.services.PiperManager
 import dev.botak.core.services.PiperVoiceInfo
 import dev.botak.core.services.TTSService
 import dev.botak.core.services.TtsBackendId
+import dev.botak.core.services.VoiceCapabilities
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -450,7 +451,12 @@ class SettingsWindow(
             if (!populating && service != null && language != null) {
                 val voices = service.fetchListVoiceNames(language)
                 setItems(voiceBox, voices, voices.firstOrNull())
-                voices.firstOrNull()?.let { selectVoice(service, language, it) }
+                val firstVoice = voices.firstOrNull()
+                if (firstVoice != null) {
+                    selectVoice(service, language, firstVoice)
+                } else {
+                    applyVoiceCapabilities(service, hasVoices = false)
+                }
             }
         }
         voiceBox.addActionListener {
@@ -512,7 +518,7 @@ class SettingsWindow(
         } finally {
             populating = false
         }
-        setVoiceControlsEnabled(false, supportsPitch = true)
+        setVoiceControlsEnabled(false, capabilities = VoiceCapabilities())
     }
 
     /** Shows the panel for [backendId], hides the other backend panel, and packs the window. */
@@ -554,7 +560,7 @@ class SettingsWindow(
             loadJob?.cancel()
             ttsProvider.invalidate()
             ttsService = null
-            setVoiceControlsEnabled(false, supportsPitch = true)
+            setVoiceControlsEnabled(false, capabilities = VoiceCapabilities())
             showError("Google Cloud API key cleared. Paste a key to load voices.")
             return
         }
@@ -573,7 +579,16 @@ class SettingsWindow(
     private fun switchBackend(backendId: TtsBackendId) {
         loadJob?.cancel()
         ttsService = null
-        setVoiceControlsEnabled(false, supportsPitch = backendId == TtsBackendId.GOOGLE)
+        setVoiceControlsEnabled(
+            enabled = false,
+            capabilities = VoiceCapabilities(supportsPitch = backendId == TtsBackendId.GOOGLE),
+            pitchTooltip =
+                if (backendId == TtsBackendId.GOOGLE) {
+                    null
+                } else {
+                    "Pitch adjustment is not supported by the selected backend."
+                },
+        )
         updateBackendPanels(backendId)
 
         loadJob =
@@ -636,8 +651,7 @@ class SettingsWindow(
         }
         ttsService = service
         val hasVoices = languages.isNotEmpty()
-        setVoiceControlsEnabled(hasVoices, supportsPitch = service.supportsPitch)
-        speedControl.isEnabled = true
+        applyVoiceCapabilities(service, hasVoices)
         if (!hasVoices && service.backendId == TtsBackendId.PIPER) {
             statusLabel.foreground = Theme.muted
             statusLabel.text = "Download the Piper runtime and a voice model above."
@@ -911,6 +925,7 @@ class SettingsWindow(
     ) {
         try {
             service.selectVoice(language, voice)
+            applyVoiceCapabilities(service, hasVoices = true)
             clearStatus()
         } catch (e: IllegalArgumentException) {
             LOGGER.warn("Failed to select voice", e)
@@ -968,20 +983,35 @@ class SettingsWindow(
         statusLabel.toolTipText = message
     }
 
+    /** Applies the active voice's speed and pitch capabilities to the settings controls. */
+    private fun applyVoiceCapabilities(
+        service: TTSService,
+        hasVoices: Boolean,
+    ) {
+        val capabilities = service.voiceCapabilities()
+        val subject = if (service.backendId == TtsBackendId.PIPER) "the selected backend" else "the selected voice"
+        setVoiceControlsEnabled(
+            enabled = hasVoices,
+            capabilities = capabilities,
+            speedEnabledWithoutVoices = !hasVoices && service.backendId == TtsBackendId.PIPER,
+            speedTooltip = "Speed adjustment is not supported by $subject.",
+            pitchTooltip = "Pitch adjustment is not supported by $subject.",
+        )
+    }
+
     /** Enables or disables the controls that need an active TTS service and voice list. */
     private fun setVoiceControlsEnabled(
         enabled: Boolean,
-        supportsPitch: Boolean,
+        capabilities: VoiceCapabilities = VoiceCapabilities(),
+        speedEnabledWithoutVoices: Boolean = false,
+        speedTooltip: String? = null,
+        pitchTooltip: String? = null,
     ) {
         listOf(languageBox, voiceBox).forEach { it.isEnabled = enabled }
-        speedControl.isEnabled = enabled
-        pitchControl.isEnabled = enabled && supportsPitch
-        pitchControl.toolTipText =
-            if (!supportsPitch) {
-                "Pitch adjustment is not supported by the selected backend."
-            } else {
-                null
-            }
+        speedControl.isEnabled = (enabled || speedEnabledWithoutVoices) && capabilities.supportsSpeed
+        pitchControl.isEnabled = enabled && capabilities.supportsPitch
+        speedControl.toolTipText = if (!capabilities.supportsSpeed) speedTooltip else null
+        pitchControl.toolTipText = if (!capabilities.supportsPitch) pitchTooltip else null
     }
 
     /** Replaces the items of [box] with [items] and selects [selected]. */

@@ -29,7 +29,7 @@ class PiperTtsBackend(
     override val id: TtsBackendId = TtsBackendId.PIPER
 
     /** Piper's CLI exposes speaking rate (`--length-scale`) but no pitch shift parameter. */
-    override val supportsPitch: Boolean = false
+    override fun voiceCapabilities(voiceName: String): VoiceCapabilities = VoiceCapabilities(supportsSpeed = true, supportsPitch = false)
 
     override fun listVoices(): List<Voice> =
         piperManager.listInstalledVoices().map { installed ->

@@ -119,6 +119,30 @@ class GoogleTtsClientTest {
     }
 
     @Test
+    fun `synthesize omits pitch and speakingRate when null in audioConfig`() {
+        withClient { server, client ->
+            val audio = byteArrayOf(0x01, 0x02)
+            server.enqueue(
+                MockResponse().setBody("""{"audioContent": "${Base64.getEncoder().encodeToString(audio)}"}"""),
+            )
+
+            client.synthesize(
+                text = "hello",
+                languageCode = "en-US",
+                voiceName = "en-US-Journey-O",
+                audioConfig = AudioConfig(pitch = null, speakingRate = null, sampleRateHertz = 24000),
+            )
+
+            val recorded = server.takeRequest()
+            val audioConfigNode = mapper.readTree(recorded.body.readUtf8()).path("audioConfig")
+            assertEquals("LINEAR16", audioConfigNode.path("audioEncoding").asText())
+            assertEquals(24000, audioConfigNode.path("sampleRateHertz").asInt())
+            assertEquals(false, audioConfigNode.has("pitch"))
+            assertEquals(false, audioConfigNode.has("speakingRate"))
+        }
+    }
+
+    @Test
     fun `synthesize surfaces the api error status and message`() {
         withClient { server, client ->
             server.enqueue(
