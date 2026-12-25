@@ -7,6 +7,7 @@ import dev.botak.client.Theme
 import dev.botak.client.TtsProvider
 import dev.botak.client.forceFocusToWindow
 import dev.botak.core.services.AudioStreamService
+import dev.botak.core.services.ConfigService
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -53,7 +54,8 @@ private const val CARD_ARC = 16
  * translucent, so the card overlays other applications without fully occluding them.
  *
  * Pressing Enter speaks the typed text: it is synthesized, then streamed to the virtual
- * microphone while [appState] carries it as the now-playing text. The card can be dragged anywhere
+ * microphone (and optionally the default speakers when enabled in settings) while [appState]
+ * carries it as the now-playing text. The card can be dragged anywhere
  * on screen by its padding, and right-clicking it opens the menu supplied by [contextMenu].
  *
  * The window is shown when it is both [enabled] and not hidden by [toggleVisibility]. Whenever it
@@ -63,7 +65,8 @@ private const val CARD_ARC = 16
  *
  * @param scope Scope for the playback coroutines; its dispatcher must be the event dispatch thread.
  * @param ttsProvider Supplies the service used to synthesize speech.
- * @param audioStreamService Service used to stream audio to the virtual microphone.
+ * @param audioStreamService Service used to stream audio to the virtual microphone and optionally
+ *   the default speakers.
  * @param appState Shared UI state updated with the now-playing text for the subtitle page.
  * @param contextMenu Builds the menu shown when the card is right-clicked.
  * @param onClose Called when the user closes the window (for example with Alt+F4).
@@ -234,7 +237,11 @@ class AppWindow(
                     setBusy(StatusIconButton.State.PLAYING)
                     showStatus("Now playing: $text", Theme.muted)
                     appState.updateNowPlaying(text)
-                    audioStreamService.streamToVirtualAudio(speech.pcmBytes, speech.sampleRateHz.toFloat())
+                    audioStreamService.streamToVirtualAudio(
+                        speech.pcmBytes,
+                        speech.sampleRateHz.toFloat(),
+                        alsoPlayToSpeakers = ConfigService.userSettings.speakerPlaybackEnabled,
+                    )
                     showIdleStatus()
                 } catch (e: CancellationException) {
                     showIdleStatus()

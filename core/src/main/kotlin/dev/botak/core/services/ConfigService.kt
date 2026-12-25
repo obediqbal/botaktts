@@ -86,6 +86,8 @@ object ConfigService {
      *   switching backends restores each backend's previous voice choice.
      * @property googleApiKey User-supplied Google Cloud API key sent via `X-Goog-Api-Key`. Stored
      *   locally in `settings.json`; defaults to empty.
+     * @property speakerPlaybackEnabled Whether spoken text is also played through the default
+     *   system speakers while streaming to the virtual microphone. Defaults to `false`.
      */
     data class UserSettings(
         var languageCode: String,
@@ -97,13 +99,15 @@ object ConfigService {
         var backend: TtsBackendId = TtsBackendId.GOOGLE,
         var backendVoices: MutableMap<String, VoiceSelection> = mutableMapOf(),
         var googleApiKey: String = "",
+        var speakerPlaybackEnabled: Boolean = false,
     ) {
         /** Returns a string representation with [googleApiKey] redacted when set. */
         override fun toString(): String {
             val maskedKey = if (googleApiKey.isEmpty()) "" else "<redacted>"
             return "UserSettings(languageCode=$languageCode, voiceName=$voiceName, pitch=$pitch, " +
                 "speed=$speed, volume=$volume, subtitlesEnabled=$subtitlesEnabled, " +
-                "backend=$backend, backendVoices=$backendVoices, googleApiKey=$maskedKey)"
+                "backend=$backend, backendVoices=$backendVoices, googleApiKey=$maskedKey, " +
+                "speakerPlaybackEnabled=$speakerPlaybackEnabled)"
         }
     }
 
@@ -152,8 +156,9 @@ object ConfigService {
      * versions that showed subtitles in a window, and then to `false`. `backend` is optional and
      * defaults to [TtsBackendId.GOOGLE] when absent or unrecognized. `backendVoices` is optional
      * and must be a JSON object when present; entries missing textual `languageCode` or `voiceName`
-     * fields are skipped. `googleApiKey` is optional and defaults to `""` when absent. Unknown
-     * fields (including the legacy subtitle window bounds) are ignored.
+     * fields are skipped. `googleApiKey` is optional and defaults to `""` when absent.
+     * `speakerPlaybackEnabled` is optional and defaults to `false` when absent. Unknown fields
+     * (including the legacy subtitle window bounds) are ignored.
      *
      * @param root The root node of the settings JSON.
      * @return the settings described by [root].
@@ -207,6 +212,7 @@ object ConfigService {
             backend = backend,
             backendVoices = backendVoices,
             googleApiKey = optional("googleApiKey")?.string("googleApiKey") ?: "",
+            speakerPlaybackEnabled = optional("speakerPlaybackEnabled")?.boolean("speakerPlaybackEnabled") ?: false,
         )
     }
 

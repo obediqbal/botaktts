@@ -1,13 +1,17 @@
 package dev.botak.core.services
 
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.supervisorScope
 import kotlinx.coroutines.withContext
 import org.slf4j.LoggerFactory
 import javax.sound.sampled.AudioFormat
 import javax.sound.sampled.AudioSystem
 import javax.sound.sampled.DataLine
+import javax.sound.sampled.Mixer
 import javax.sound.sampled.SourceDataLine
 import kotlin.math.min
 
@@ -26,6 +30,14 @@ class AudioStreamService {
     companion object {
         private val LOGGER = LoggerFactory.getLogger(AudioStreamService::class.java)
         private val USER_SETTINGS = ConfigService.userSettings
+
+        /**
+         * Generic Windows DirectSound alias that forwards to the OS default output device.
+         *
+         * Excluded when selecting a distinct speaker output alongside a virtual cable because
+         * Java Sound cannot tell whether this alias currently points to the virtual cable.
+         */
+        private const val DEFAULT_OUTPUT_ALIAS = "Primary Sound Driver"
     }
 
     /**
@@ -144,11 +156,18 @@ class AudioStreamService {
      * Streams the given [audioData] to a virtual audio device so it can be picked up as microphone
      * input by voice chat applications.
      *
+     * When [alsoPlayToSpeakers] is `true`, the same audio is also streamed concurrently to a
+     * speaker output device distinct from [virtualAudioName] via [runPlaybackOutputs]. If no
+     * distinct output device is available, the speaker stream is skipped with a warning. Failures
+     * on the speaker output are logged via a warning and do not fail the virtual audio output.
+     *
      * @param audioData Raw 16-bit signed little-endian PCM audio bytes.
      * @param sampleRate Sample rate of the audio in hertz.
      * @param virtualAudioName Substring used to match the target mixer by name; defaults to the
      *   VB-Audio Virtual Cable input.
      * @param channels Number of audio channels; defaults to mono (`1`).
+     * @param alsoPlayToSpeakers When `true`, also streams [audioData] to a distinct speaker output
+     *   concurrently. Defaults to `false`.
      * @throws IllegalStateException if no mixer matching [virtualAudioName] is found.
      */
     suspend fun streamToVirtualAudio(
@@ -156,6 +175,162 @@ class AudioStreamService {
         sampleRate: Float,
         virtualAudioName: String = "CABLE Input (VB-Audio Virtual Cable)",
         channels: Int = 1,
+        alsoPlayToSpeakers: Boolean = false,
+    ) {
+        if (!alsoPlayToSpeakers) {
+            streamToVirtualAudioDevice(audioData, sampleRate, virtualAudioName, channels)
+            return
+        }
+        runPlaybackOutputs(
+            primary = { streamToVirtualAudioDevice(audioData, sampleRate, virtualAudioName, channels) },
+            secondary = { streamToDistinctSpeakers(audioData, sampleRate, channels, virtualAudioName) },
+        )
+    }
+
+    /**
+     * Streams [audioData] to the first output mixer that is distinct from [virtualAudioName] and
+     * supports [sampleRate]/[channels] or one of its [candidateFormats].
+     *
+     * Fallback formats are tried strictly on the selected mixer so playback cannot fall back to
+     * the virtual cable. If no distinct output device supports playback, logs a warning and skips
+     * the stream.
+     *
+     * @param audioData Raw 16-bit signed little-endian PCM audio bytes.
+     * @param sampleRate Sample rate of the audio in hertz.
+     * @param channels Number of audio channels.
+     * @param virtualAudioName Substring identifying the virtual audio device to exclude.
+     */
+    internal suspend fun streamToDistinctSpeakers(
+        audioData: ByteArray,
+        sampleRate: Float,
+        channels: Int,
+        virtualAudioName: String,
+    ) = withContext(Dispatchers.IO) {
+        val requestedFormat = createAudioFormat(sampleRate, channels)
+        val candidates =
+            candidateFormats(
+                requestedRate = requestedFormat.sampleRate,
+                requestedChannels = requestedFormat.channels,
+            )
+        val speakerMixerInfo =
+            selectSpeakerMixerInfo(
+                mixers = AudioSystem.getMixerInfo(),
+                excludedName = virtualAudioName,
+                supportsPlayback = { info ->
+                    val mixer = AudioSystem.getMixer(info)
+                    candidates.any { format ->
+                        mixer.isLineSupported(DataLine.Info(SourceDataLine::class.java, format))
+                    }
+                },
+            )
+        if (speakerMixerInfo == null) {
+            LOGGER.warn(
+                "Skipping speaker playback because no output device distinct from '$virtualAudioName' is available.",
+            )
+            return@withContext
+        }
+        val speakerMixer = AudioSystem.getMixer(speakerMixerInfo)
+        val (line, targetFormat) = openLineWithFallback(requestedFormat, mixer = speakerMixer)
+        val preparedAudio = convertPcmIfNeeded(audioData, requestedFormat, targetFormat)
+        streamAudio(line, preparedAudio, "to ${speakerMixerInfo.name}")
+    }
+
+    /**
+     * Selects the first mixer in [mixers] that is distinct from [excludedName] and passes
+     * [supportsPlayback], or returns `null` when no distinct output is available.
+     *
+     * Excludes mixers whose name contains [excludedName] (case-insensitive) and the generic
+     * [DEFAULT_OUTPUT_ALIAS] wrapper, which may route to the excluded virtual cable when the cable
+     * is the OS default output.
+     *
+     * @param mixers Available Java Sound mixers in platform order.
+     * @param excludedName Substring identifying the virtual audio device to exclude.
+     * @param supportsPlayback Predicate returning whether the mixer supports a playable format.
+     * @return the selected [Mixer.Info], or `null` if none qualify.
+     */
+    internal fun selectSpeakerMixerInfo(
+        mixers: Array<Mixer.Info>,
+        excludedName: String,
+        supportsPlayback: (Mixer.Info) -> Boolean,
+    ): Mixer.Info? =
+        mixers.firstOrNull { info ->
+            !info.name.contains(excludedName, ignoreCase = true) &&
+                !info.name.equals(DEFAULT_OUTPUT_ALIAS, ignoreCase = true) &&
+                supportsPlayback(info)
+        }
+
+    /**
+     * Runs [primary] (virtual audio) and [secondary] (speakers) concurrently under a
+     * [supervisorScope].
+     *
+     * - Both outputs start concurrently and cancel together when the caller is cancelled.
+     * - If [primary] fails, waits for [secondary] to finish and then rethrows the primary error.
+     * - If only [secondary] fails, passes the error to [onSecondaryFailure] and returns normally.
+     * - If both fail, passes the secondary error to [onSecondaryFailure] and rethrows the primary
+     *   error.
+     *
+     * Marked `internal` so unit tests can verify concurrency, error isolation, and cancellation
+     * without requiring real audio devices.
+     *
+     * @param primary Suspending block for the required virtual audio output.
+     * @param secondary Suspending block for the optional speaker output.
+     * @param onSecondaryFailure Callback invoked when [secondary] fails; defaults to logging a
+     *   warning.
+     * @throws Throwable the error thrown by [primary], if any.
+     */
+    internal suspend fun runPlaybackOutputs(
+        primary: suspend () -> Unit,
+        secondary: suspend () -> Unit,
+        onSecondaryFailure: (Throwable) -> Unit = { error ->
+            LOGGER.warn("Failed to play audio through speakers: ${error.message}", error)
+        },
+    ) {
+        supervisorScope {
+            var primaryFailure: Throwable? = null
+            var secondaryFailure: Throwable? = null
+
+            val primaryJob =
+                launch {
+                    try {
+                        primary()
+                    } catch (e: CancellationException) {
+                        if (!coroutineContext.isActive) throw e
+                        primaryFailure = e
+                    } catch (e: Throwable) {
+                        primaryFailure = e
+                    }
+                }
+            val secondaryJob =
+                launch {
+                    try {
+                        secondary()
+                    } catch (e: CancellationException) {
+                        if (!coroutineContext.isActive) throw e
+                        secondaryFailure = e
+                    } catch (e: Throwable) {
+                        secondaryFailure = e
+                    }
+                }
+
+            primaryJob.join()
+            secondaryJob.join()
+
+            secondaryFailure?.let(onSecondaryFailure)
+            primaryFailure?.let { throw it }
+        }
+    }
+
+    /**
+     * Opens the mixer matching [virtualAudioName] and streams [audioData] to it on
+     * [Dispatchers.IO].
+     *
+     * @throws IllegalStateException if no mixer matching [virtualAudioName] is found.
+     */
+    private suspend fun streamToVirtualAudioDevice(
+        audioData: ByteArray,
+        sampleRate: Float,
+        virtualAudioName: String,
+        channels: Int,
     ) = withContext(Dispatchers.IO) {
         val requestedFormat = createAudioFormat(sampleRate, channels)
 
