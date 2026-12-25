@@ -15,6 +15,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runInterruptible
 import kotlinx.coroutines.withContext
@@ -1101,7 +1102,9 @@ class SettingsWindow(
                 statusLabel.text = "Switching to ${backendId.displayName}…"
                 try {
                     val service = ttsProvider.switchBackend(backendId)
+                    if (!isActive) return@launch
                     applyLoadedService(service)
+                    if (!isActive) return@launch
                     onResult?.invoke(null)
                     if (backendId == TtsBackendId.PIPER && piperCatalog.isEmpty() && piperJob?.isActive != true) {
                         loadPiperCatalog()
@@ -1109,6 +1112,7 @@ class SettingsWindow(
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Exception) {
+                    if (!isActive) return@launch
                     LOGGER.warn("Failed to switch backend to $backendId", e)
                     val message = "Couldn't switch to ${backendId.displayName}: ${e.message ?: e.javaClass.simpleName}"
                     showError(message)
