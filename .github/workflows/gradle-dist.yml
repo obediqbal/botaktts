@@ -36,11 +36,28 @@ jobs:
       - name: Verify makensis is available
         run: makensis /VERSION
 
+      - name: Install Enigma Virtual Box
+        run: winget install --id Enigma.VirtualBox --exact --silent --accept-package-agreements --accept-source-agreements
+
+      - name: Add Enigma Virtual Box to PATH
+        run: echo "C:\Program Files (x86)\Enigma Virtual Box" >> $env:GITHUB_PATH
+
+      - name: Verify enigmavbconsole is available
+        run: |
+          $console = (Get-Command enigmavbconsole.exe -CommandType Application -ErrorAction SilentlyContinue).Source
+          if (-not $console) {
+            $console = Join-Path ${env:ProgramFiles(x86)} 'Enigma Virtual Box\enigmavbconsole.exe'
+          }
+          if (-not (Test-Path -LiteralPath $console -PathType Leaf)) {
+            throw "enigmavbconsole.exe not found at $console"
+          }
+          Write-Host "Found enigmavbconsole.exe at $console"
+
       - name: Read client version
         run: echo "PROJECT_VERSION=$(./gradlew -q :client:printVersion)" >> $env:GITHUB_ENV
 
-      - name: Build NSIS Installer
-        run: ./gradlew :client:createInstaller --stacktrace
+      - name: Build NSIS Installer and Enigma Portable
+        run: ./gradlew :client:createInstaller :client:createEnigmaPortable --stacktrace
 
       - name: Upload to Release
         uses: softprops/action-gh-release@v1
@@ -48,5 +65,6 @@ jobs:
           tag_name: v${{ env.PROJECT_VERSION }}
           files: |
             client/build/distributions/BotakTTS-${{ env.PROJECT_VERSION }}-Setup.exe
+            client/build/distributions/BotakTTS-${{ env.PROJECT_VERSION }}-EnigmaPortable.exe
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
