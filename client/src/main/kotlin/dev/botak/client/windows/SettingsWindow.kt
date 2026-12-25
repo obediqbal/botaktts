@@ -15,23 +15,37 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runInterruptible
 import kotlinx.coroutines.withContext
 import org.slf4j.LoggerFactory
+import java.awt.BasicStroke
 import java.awt.BorderLayout
 import java.awt.Component
+import java.awt.Cursor
 import java.awt.Dimension
 import java.awt.FlowLayout
+import java.awt.Graphics
+import java.awt.Graphics2D
 import java.awt.GridBagConstraints
 import java.awt.GridBagLayout
 import java.awt.Insets
+import java.awt.KeyboardFocusManager
+import java.awt.Rectangle
+import java.awt.RenderingHints
 import java.awt.Toolkit
 import java.awt.datatransfer.StringSelection
+import java.awt.geom.Ellipse2D
+import java.awt.geom.RoundRectangle2D
+import java.beans.PropertyChangeListener
 import java.util.Locale
 import javax.swing.BorderFactory
+import javax.swing.Box
+import javax.swing.BoxLayout
 import javax.swing.DefaultComboBoxModel
 import javax.swing.DefaultListCellRenderer
+import javax.swing.Icon
 import javax.swing.JButton
 import javax.swing.JCheckBox
 import javax.swing.JComboBox
@@ -42,12 +56,17 @@ import javax.swing.JList
 import javax.swing.JOptionPane
 import javax.swing.JPanel
 import javax.swing.JPasswordField
+import javax.swing.JPopupMenu
 import javax.swing.JProgressBar
 import javax.swing.JScrollPane
 import javax.swing.JSeparator
+import javax.swing.JTabbedPane
 import javax.swing.JTextArea
 import javax.swing.JTextField
 import javax.swing.JToggleButton
+import javax.swing.Scrollable
+import javax.swing.SwingUtilities
+import javax.swing.ToolTipManager
 import javax.swing.WindowConstants
 
 private val LOGGER = LoggerFactory.getLogger("dev.botak.client.windows.SettingsWindow")
@@ -64,11 +83,45 @@ private val PITCH_RANGE = NumberRange(min = -20.0, max = 20.0, decimals = 1, sli
  */
 private val VOLUME_PERCENT_RANGE = NumberRange(min = 0.0, max = 200.0, decimals = 0, sliderStep = 5.0)
 
-/** Width of the settings content in pixels, including its padding. */
-private const val CONTENT_WIDTH = 432
+/** Width of the settings tab content viewport in pixels, including padding and scrollbar room. */
+private const val CONTENT_WIDTH = 448
+
+/** Maximum total window height in pixels for the settings frame. */
+internal const val MAX_WINDOW_HEIGHT = 600
+
+/** Maximum fraction of the usable screen height that the settings frame may occupy. */
+internal const val MAX_SCREEN_HEIGHT_RATIO = 0.85
+
+/** Minimum viewport height in pixels reserved for the scrollable tab content. */
+internal const val MIN_VIEWPORT_HEIGHT = 200
 
 /** Sentinel value in the Piper catalog language filter meaning "show all languages". */
 private const val ALL_LANGUAGES = "ALL"
+
+/**
+ * Computes the viewport height for the settings tab scroll panes, capped by both [maxWindowHeight]
+ * and [usableScreenHeight] * [MAX_SCREEN_HEIGHT_RATIO] after accounting for window chrome.
+ *
+ * The available viewport height is floored at [MIN_VIEWPORT_HEIGHT] so extremely short displays
+ * remain usable.
+ *
+ * @param contentHeight Natural preferred height of the tallest tab panel in pixels.
+ * @param chromeHeight Height of the window chrome (title bar, tab strip, borders) in pixels.
+ * @param usableScreenHeight Screen height excluding OS insets such as taskbars, in pixels.
+ * @param maxWindowHeight Hard ceiling on the total window height in pixels.
+ * @return Viewport height in pixels, at most the effective maximum viewport height.
+ */
+internal fun computeCappedViewportHeight(
+    contentHeight: Int,
+    chromeHeight: Int,
+    usableScreenHeight: Int,
+    maxWindowHeight: Int = MAX_WINDOW_HEIGHT,
+): Int {
+    val screenCap = (usableScreenHeight * MAX_SCREEN_HEIGHT_RATIO).toInt()
+    val effectiveMaxWindowHeight = minOf(maxWindowHeight, screenCap)
+    val maxViewportHeight = (effectiveMaxWindowHeight - chromeHeight).coerceAtLeast(MIN_VIEWPORT_HEIGHT)
+    return minOf(contentHeight, maxViewportHeight)
+}
 
 /**
  * What the settings window needs to show and control the OBS subtitle page.
@@ -96,13 +149,12 @@ interface SubtitleControl {
 /**
  * Settings window for the BotakTTS application.
  *
- * Lets the user switch between speech synthesis backends (Google Cloud or local Piper), manage
- * on-demand Piper runtime and voice model downloads, choose a language and voice, and adjust speed,
- * pitch and volume, each with a slider for quick changes and a number field for exact values. A
- * preview section synthesizes and plays back arbitrary text through
- * the system speakers, a playback section toggles whether spoken text also plays through the
- * default speakers while streaming to the virtual microphone, and a subtitles section switches the
- * OBS browser-source page on or off and shows its address.
+ * Organized into two scrollable tabs inside a height-capped window so every control remains
+ * reachable on smaller or scaled screens:
+ * - **Profile**: profile management, backend/language/voice selection, speed/pitch/volume controls,
+ *   status line, and preview synthesis.
+ * - **General**: Google Cloud API key configuration, on-demand Piper runtime and voice model
+ *   downloads, speaker playback toggle, and OBS browser-source subtitles.
  *
  * The backend selector stays enabled even if the active backend fails to connect, so the user can
  * always switch away from an unreachable service.
@@ -131,7 +183,11 @@ class SettingsWindow(
     private val onProfilesChanged: () -> Unit = {},
 ) {
     private val frame = JFrame("Botak TTS Settings")
-    private val contentPanel = JPanel(GridBagLayout())
+    private val tabbedPane = JTabbedPane()
+    private val profilePanel = ScrollablePanel()
+    private val profileScrollPane = createScrollPane(profilePanel)
+    private val generalPanel = ScrollablePanel()
+    private val generalScrollPane = createScrollPane(generalPanel)
     private val profileBox = JComboBox<ConfigService.Profile>()
     private val newProfileButton = JButton("New")
     private val renameProfileButton = JButton("Rename")
@@ -160,15 +216,23 @@ class SettingsWindow(
             }
         }
 
-    // Google Cloud BYOK API key controls (visible only when Google Cloud backend is selected).
+    // Google Cloud BYOK API key controls (always shown in the General tab).
     private val googlePanel = JPanel(GridBagLayout())
     private val googleApiKeyField = JPasswordField()
     private val googleApiKeyEchoChar = googleApiKeyField.echoChar
     private val googleShowKeyToggle = JToggleButton("Show")
     private val googleApplyKeyButton = JButton("Apply")
-    private val googleHintLabel = JLabel(" ")
+    private val googleHintLabel =
+        JTextArea().apply {
+            isEditable = false
+            isFocusable = false
+            isOpaque = false
+            lineWrap = true
+            wrapStyleWord = true
+            border = BorderFactory.createEmptyBorder()
+        }
 
-    // Piper on-demand download controls (visible only when Piper backend is selected).
+    // Piper on-demand download controls (always shown in the General tab).
     private val piperPanel = JPanel(GridBagLayout())
     private val piperRuntimeLabel = JLabel()
     private val piperRuntimeButton = JButton("Install runtime")
@@ -190,8 +254,7 @@ class SettingsWindow(
     private val previewButton = JButton("Play preview")
     private val statusLabel = JLabel(" ")
     private val speakerPlaybackCheckBox = JCheckBox("Also play through speakers")
-    private val speakerPlaybackHintLabel = JLabel(" ")
-    private val subtitlesCheckBox = JCheckBox("Show subtitles in OBS (browser source)")
+    private val subtitlesCheckBox = JCheckBox("Show subtitles in OBS")
     private val subtitleUrlField = JTextField()
     private val copyUrlButton = JButton("Copy")
     private val subtitleHintLabel = JLabel(" ")
@@ -206,22 +269,45 @@ class SettingsWindow(
     private var installedKeysJob: Job? = null
     private var piperCatalog: List<PiperVoiceInfo> = emptyList()
     private var installedPiperKeys: Set<String> = emptySet()
+    private val focusScrollListener =
+        PropertyChangeListener { evt ->
+            val owner = evt.newValue as? Component ?: return@PropertyChangeListener
+            if (!frame.isVisible) return@PropertyChangeListener
+            val targetPanel =
+                when {
+                    SwingUtilities.isDescendingFrom(owner, profilePanel) -> profilePanel
+                    SwingUtilities.isDescendingFrom(owner, generalPanel) -> generalPanel
+                    else -> return@PropertyChangeListener
+                }
+            val parent = owner.parent ?: return@PropertyChangeListener
+            val bounds = SwingUtilities.convertRectangle(parent, owner.bounds, targetPanel)
+            targetPanel.scrollRectToVisible(
+                Rectangle(bounds.x, (bounds.y - 8).coerceAtLeast(0), bounds.width, bounds.height + 16),
+            )
+        }
 
     init {
         frame.defaultCloseOperation = WindowConstants.HIDE_ON_CLOSE
         frame.iconImages = listOf(SpeakerIcon.image(16), SpeakerIcon.image(32), SpeakerIcon.image(64))
         frame.isResizable = false
+        ToolTipManager.sharedInstance().initialDelay = 200
+        frame.addPropertyChangeListener("graphicsConfiguration") {
+            if (frame.isDisplayable) {
+                resizeFrame()
+            }
+        }
+        KeyboardFocusManager.getCurrentKeyboardFocusManager().addPropertyChangeListener("focusOwner", focusScrollListener)
         buildContent()
         wireControls()
         showInitialValues()
-        frame.contentPane = contentPanel
+        frame.contentPane = tabbedPane
         updateBackendPanels(ConfigService.userSettings.activeProfile.backend)
         frame.setLocationRelativeTo(null)
     }
 
     /**
      * Shows the window and brings it to the front. Loads the voice list if it is not loaded yet,
-     * refreshes the active profile, backend panel, playback, and subtitles sections.
+     * refreshes the active profile, backend hints and status, playback, and subtitles sections.
      */
     fun show() {
         refreshSpeakerPlayback()
@@ -240,6 +326,7 @@ class SettingsWindow(
         } finally {
             populating = false
         }
+        clearGoogleHint()
         updateBackendPanels(activeBackend)
         if (ttsService == null && loadJob?.isActive != true) {
             loadVoices()
@@ -272,6 +359,7 @@ class SettingsWindow(
         } finally {
             populating = false
         }
+        clearGoogleHint()
         updateBackendPanels(profile.backend)
         loadJob?.cancel()
         ttsService = null
@@ -319,48 +407,60 @@ class SettingsWindow(
         subtitleUrlField.text = subtitles.url
         copyUrlButton.text = "Copy"
         val error = subtitles.error
-        when {
-            error != null -> {
-                subtitleHintLabel.text = error
-                subtitleHintLabel.foreground = Theme.error
-            }
-            subtitles.enabled -> {
-                subtitleHintLabel.text = "Add a Browser source in OBS and paste this address."
-                subtitleHintLabel.foreground = Theme.muted
-            }
-            else -> {
-                subtitleHintLabel.text = "Off. Spoken text is not shared with OBS."
-                subtitleHintLabel.foreground = Theme.muted
-            }
+        val wasVisible = subtitleHintLabel.isVisible
+        if (error != null) {
+            subtitleHintLabel.text = error
+            subtitleHintLabel.foreground = Theme.error
+            subtitleHintLabel.isVisible = true
+        } else {
+            subtitleHintLabel.text = " "
+            subtitleHintLabel.isVisible = false
+        }
+        if (wasVisible != subtitleHintLabel.isVisible && frame.isDisplayable) {
+            resizeFrame()
         }
     }
 
     /** Releases the window. The instance must not be used afterwards. */
     fun dispose() {
+        KeyboardFocusManager.getCurrentKeyboardFocusManager().removePropertyChangeListener("focusOwner", focusScrollListener)
         installedKeysJob?.cancel()
         piperJob?.cancel()
         loadJob?.cancel()
         frame.dispose()
     }
 
-    /** Lays out all sections top to bottom in a single column. */
+    /** Builds the `"Profile"` and `"General"` tabs inside [tabbedPane] and configures renderers. */
     private fun buildContent() {
-        contentPanel.border = BorderFactory.createEmptyBorder(16, 16, 16, 16)
-        val constraints =
-            GridBagConstraints().apply {
-                gridx = 0
-                weightx = 1.0
-                fill = GridBagConstraints.HORIZONTAL
-                anchor = GridBagConstraints.NORTHWEST
-            }
+        buildProfileTab()
+        buildGeneralTab()
+        tabbedPane.putClientProperty(
+            FlatClientProperties.TABBED_PANE_TAB_TYPE,
+            FlatClientProperties.TABBED_PANE_TAB_TYPE_CARD,
+        )
+        tabbedPane.putClientProperty(
+            FlatClientProperties.STYLE,
+            "cardTabSelectionHeight: 0; cardTabArc: 0; tabHeight: 26; " +
+                "tabInsets: 2,12,2,12; tabAreaInsets: 8,16,0,16; " +
+                "selectedBackground: \$Panel.background; foreground: #9e9e9e; " +
+                "selectedForeground: \$Label.foreground; hoverForeground: \$Label.foreground; " +
+                "focusColor: #52565a; showTabSeparators: false",
+        )
+        tabbedPane.addTab("Profile", profileScrollPane)
+        tabbedPane.addTab("General", generalScrollPane)
 
-        fun add(
-            component: Component,
-            top: Int,
-        ) {
-            constraints.insets = Insets(top, 0, 0, 0)
-            contentPanel.add(component, constraints)
-        }
+        profileBox.renderer = ProfileRenderer()
+        languageBox.renderer = LanguageRenderer()
+        piperLanguageFilterBox.renderer = PiperLanguageFilterRenderer()
+        piperCatalogBox.renderer = PiperVoiceRenderer()
+        statusLabel.font = statusLabel.font.deriveFont(12f)
+        statusLabel.foreground = Theme.muted
+    }
+
+    /** Populates the `"Profile"` tab with profile, voice, and preview controls. */
+    private fun buildProfileTab() {
+        profilePanel.border = BorderFactory.createEmptyBorder(16, 16, 16, 16)
+        val add = sectionAdder(profilePanel)
 
         add(heading("Profile"), 0)
         add(profileBox, 8)
@@ -374,13 +474,6 @@ class SettingsWindow(
         add(heading("Voice"), 12)
         add(JLabel("Backend"), 10)
         add(backendBox, 4)
-
-        buildGooglePanel()
-        add(googlePanel, 10)
-
-        buildPiperPanel()
-        add(piperPanel, 10)
-
         add(JLabel("Language"), 10)
         add(languageBox, 4)
         add(JLabel("Voice"), 10)
@@ -400,33 +493,99 @@ class SettingsWindow(
         add(JScrollPane(previewArea), 8)
         add(trailing(previewButton), 8)
 
+        addVerticalFiller(profilePanel)
+    }
+
+    /** Populates the `"General"` tab with Google Cloud, Piper downloads, playback, and subtitles. */
+    private fun buildGeneralTab() {
+        generalPanel.border = BorderFactory.createEmptyBorder(16, 16, 16, 16)
+        val add = sectionAdder(generalPanel)
+
+        buildGooglePanel()
+        add(googlePanel, 0)
+
+        buildPiperPanel()
+        add(piperPanel, 10)
+
         add(JSeparator(), 12)
         add(heading("Playback"), 12)
         add(speakerPlaybackCheckBox, 8)
-        speakerPlaybackHintLabel.font = speakerPlaybackHintLabel.font.deriveFont(12f)
-        speakerPlaybackHintLabel.foreground = Theme.muted
-        add(speakerPlaybackHintLabel, 6)
 
         add(JSeparator(), 12)
         add(heading("OBS subtitles"), 12)
-        add(subtitlesCheckBox, 8)
+        add(
+            labelWithHelp(
+                subtitlesCheckBox,
+                "Add a Browser source in OBS and paste this URL.",
+            ),
+            8,
+        )
         subtitleUrlField.isEditable = false
         val urlRow = JPanel(BorderLayout(8, 0))
         urlRow.add(subtitleUrlField, BorderLayout.CENTER)
         urlRow.add(copyUrlButton, BorderLayout.EAST)
         add(urlRow, 6)
         subtitleHintLabel.font = subtitleHintLabel.font.deriveFont(12f)
+        subtitleHintLabel.isVisible = false
         add(subtitleHintLabel, 6)
 
-        profileBox.renderer = ProfileRenderer()
-        languageBox.renderer = LanguageRenderer()
-        piperLanguageFilterBox.renderer = PiperLanguageFilterRenderer()
-        piperCatalogBox.renderer = PiperVoiceRenderer()
-        statusLabel.font = statusLabel.font.deriveFont(12f)
-        statusLabel.foreground = Theme.muted
+        addVerticalFiller(generalPanel)
     }
 
-    /** Builds the collapsible Google Cloud BYOK API key panel. */
+    /**
+     * Returns a helper that appends full-width rows top to bottom inside [panel].
+     *
+     * @param panel Panel using [GridBagLayout] that receives the stacked components.
+     * @return Function taking the component and its top inset in pixels.
+     */
+    private fun sectionAdder(panel: JPanel): (Component, Int) -> Unit {
+        val constraints =
+            GridBagConstraints().apply {
+                gridx = 0
+                weightx = 1.0
+                fill = GridBagConstraints.HORIZONTAL
+                anchor = GridBagConstraints.NORTHWEST
+            }
+        return { component, top ->
+            constraints.insets = Insets(top, 0, 0, 0)
+            panel.add(component, constraints)
+        }
+    }
+
+    /**
+     * Adds an invisible expanding filler at the bottom of [panel] so rows stay top-aligned when
+     * the tab content is shorter than the scroll viewport.
+     *
+     * @param panel Tab panel using [GridBagLayout].
+     */
+    private fun addVerticalFiller(panel: JPanel) {
+        val filler = JPanel().apply { isOpaque = false }
+        val constraints =
+            GridBagConstraints().apply {
+                gridx = 0
+                weightx = 1.0
+                weighty = 1.0
+                fill = GridBagConstraints.VERTICAL
+                anchor = GridBagConstraints.NORTHWEST
+            }
+        panel.add(filler, constraints)
+    }
+
+    /**
+     * Wraps [panel] in a borderless vertical-only [JScrollPane] suitable for a settings tab.
+     *
+     * @param panel Content panel to scroll.
+     * @return Configured scroll pane with smooth unit scrolling and no horizontal scrollbar.
+     */
+    private fun createScrollPane(panel: JPanel): JScrollPane =
+        JScrollPane(panel).apply {
+            horizontalScrollBarPolicy = JScrollPane.HORIZONTAL_SCROLLBAR_NEVER
+            verticalScrollBarPolicy = JScrollPane.VERTICAL_SCROLLBAR_AS_NEEDED
+            border = BorderFactory.createEmptyBorder()
+            verticalScrollBar.unitIncrement = 16
+        }
+
+    /** Builds the Google Cloud BYOK API key panel shown in the General tab. */
     private fun buildGooglePanel() {
         googlePanel.border =
             BorderFactory.createCompoundBorder(
@@ -449,7 +608,13 @@ class SettingsWindow(
             googlePanel.add(component, c)
         }
 
-        addRow(JLabel("API key"), 0)
+        addRow(
+            labelWithHelp(
+                JLabel("API key"),
+                "Saved locally in settings.json. Restrict this key to Cloud Text-to-Speech API.",
+            ),
+            0,
+        )
 
         val actions = JPanel(FlowLayout(FlowLayout.TRAILING, 6, 0))
         actions.add(googleShowKeyToggle)
@@ -461,12 +626,12 @@ class SettingsWindow(
         addRow(keyRow, 4)
 
         googleHintLabel.font = googleHintLabel.font.deriveFont(12f)
-        googleHintLabel.foreground = Theme.muted
-        refreshGoogleHint()
+        googleHintLabel.foreground = Theme.error
+        googleHintLabel.isVisible = false
         addRow(googleHintLabel, 4)
     }
 
-    /** Builds the collapsible Piper download and model management panel. */
+    /** Builds the Piper download and model management panel shown in the General tab. */
     private fun buildPiperPanel() {
         piperPanel.border =
             BorderFactory.createCompoundBorder(
@@ -511,6 +676,7 @@ class SettingsWindow(
 
         piperHintLabel.font = piperHintLabel.font.deriveFont(12f)
         piperHintLabel.foreground = Theme.muted
+        piperHintLabel.text = "No models loaded. Click Refresh."
         addRow(piperHintLabel, 4)
 
         refreshPiperRuntimeStatus()
@@ -522,6 +688,72 @@ class SettingsWindow(
         JLabel(text).apply {
             putClientProperty(FlatClientProperties.STYLE_CLASS, "h3")
         }
+
+    /**
+     * Pairs [control] with a focusable `i` info button that shows [tooltip] on hover and opens a
+     * popup on click, Enter, or Space.
+     *
+     * @param control Label or checkbox that the info icon describes.
+     * @param tooltip Short help text shown on hover or keyboard activation.
+     * @return Row panel aligned to the leading edge with no extra outer padding.
+     */
+    private fun labelWithHelp(
+        control: JComponent,
+        tooltip: String,
+    ): JPanel =
+        JPanel().apply {
+            layout = BoxLayout(this, BoxLayout.X_AXIS)
+            isOpaque = false
+            add(control)
+            add(Box.createHorizontalStrut(4))
+            add(
+                JButton(InfoIcon).apply {
+                    toolTipText = tooltip
+                    cursor = Cursor.getPredefinedCursor(Cursor.HAND_CURSOR)
+                    margin = Insets(0, 0, 0, 0)
+                    putClientProperty(
+                        FlatClientProperties.STYLE,
+                        "background: #00000000; hoverBackground: #00000000; pressedBackground: #00000000; " +
+                            "borderColor: #00000000; hoverBorderColor: #00000000; focusedBorderColor: #7a7e85; " +
+                            "borderWidth: 1; innerFocusWidth: 0; focusWidth: 0; arc: 4; margin: 2,2,2,2; " +
+                            "minimumWidth: 0; minimumHeight: 0",
+                    )
+                    accessibleContext.accessibleName = "Info"
+                    accessibleContext.accessibleDescription = tooltip
+                    addActionListener { showHelpPopup(this, tooltip) }
+                },
+            )
+            add(Box.createHorizontalGlue())
+        }
+
+    /**
+     * Opens a lightweight popup anchored below [anchor] containing wrapped [text] for keyboard
+     * and click access to inline help.
+     *
+     * @param anchor Component the popup is aligned beneath.
+     * @param text Help text to display.
+     */
+    private fun showHelpPopup(
+        anchor: Component,
+        text: String,
+    ) {
+        val area =
+            JTextArea(text).apply {
+                isEditable = false
+                isFocusable = false
+                lineWrap = true
+                wrapStyleWord = true
+                isOpaque = false
+                font = font.deriveFont(12f)
+                border = BorderFactory.createEmptyBorder(6, 8, 6, 8)
+                setSize(260, Short.MAX_VALUE.toInt())
+                preferredSize = Dimension(260, preferredSize.height)
+            }
+        JPopupMenu().apply {
+            add(area)
+            show(anchor, 0, anchor.height + 2)
+        }
+    }
 
     /** Wraps [component] in a row that aligns it to the trailing edge. */
     private fun trailing(component: JComponent): JPanel =
@@ -594,10 +826,8 @@ class SettingsWindow(
         previewButton.addActionListener { playPreview() }
         speakerPlaybackCheckBox.addActionListener {
             if (!populating) {
-                val enabled = speakerPlaybackCheckBox.isSelected
-                ConfigService.userSettings.speakerPlaybackEnabled = enabled
+                ConfigService.userSettings.speakerPlaybackEnabled = speakerPlaybackCheckBox.isSelected
                 ConfigService.saveUserSettings()
-                refreshSpeakerPlaybackHint(enabled)
             }
         }
         subtitlesCheckBox.addActionListener {
@@ -630,11 +860,10 @@ class SettingsWindow(
         } finally {
             populating = false
         }
-        refreshSpeakerPlaybackHint(settings.speakerPlaybackEnabled)
         setVoiceControlsEnabled(false, capabilities = VoiceCapabilities())
     }
 
-    /** Updates the speaker playback checkbox and hint text from persisted user settings. */
+    /** Updates the speaker playback checkbox from persisted user settings. */
     private fun refreshSpeakerPlayback() {
         val enabled = ConfigService.userSettings.speakerPlaybackEnabled
         populating = true
@@ -643,18 +872,6 @@ class SettingsWindow(
         } finally {
             populating = false
         }
-        refreshSpeakerPlaybackHint(enabled)
-    }
-
-    /** Updates the speaker playback hint label to reflect whether dual playback is [enabled]. */
-    private fun refreshSpeakerPlaybackHint(enabled: Boolean) {
-        speakerPlaybackHintLabel.foreground = Theme.muted
-        speakerPlaybackHintLabel.text =
-            if (enabled) {
-                "Hear spoken text on your default speakers while it plays to the virtual mic."
-            } else {
-                "Off. Spoken text plays only to the virtual mic."
-            }
     }
 
     /** Rebuilds the profile selector model and Delete button state without firing listeners. */
@@ -726,62 +943,142 @@ class SettingsWindow(
         }
     }
 
-    /** Shows the panel for [backendId], hides the other backend panel, and packs the window. */
+    /**
+     * Refreshes backend hints and runtime status in the General tab for [backendId] without hiding
+     * either backend panel, and recalculates the capped window height.
+     *
+     * @param backendId The currently active TTS backend.
+     */
     private fun updateBackendPanels(backendId: TtsBackendId) {
-        val showGoogle = backendId == TtsBackendId.GOOGLE
-        val showPiper = backendId == TtsBackendId.PIPER
-        if (showGoogle) {
-            refreshGoogleHint()
-        }
-        if (showPiper) {
-            refreshPiperRuntimeStatus()
+        refreshPiperRuntimeStatus()
+        if (backendId == TtsBackendId.PIPER) {
             refreshInstalledPiperKeysAsync()
         }
-        googlePanel.isVisible = showGoogle
-        piperPanel.isVisible = showPiper
         resizeFrame()
     }
 
-    /** Updates the hint text inside the Google Cloud panel based on whether a key is saved. */
-    private fun refreshGoogleHint() {
-        val hasKey = ConfigService.userSettings.googleApiKey.isNotBlank()
-        googleHintLabel.foreground = Theme.muted
-        googleHintLabel.text =
-            if (hasKey) {
-                "Stored locally in settings.json. Restrict key to Cloud Text-to-Speech API."
-            } else {
-                "Enter a Google Cloud API key restricted to Cloud Text-to-Speech API."
-            }
-    }
-
-    /** Saves the entered Google Cloud API key and reconnects the Google backend. */
+    /**
+     * Persists the trimmed Google Cloud API key and shows inline feedback only when the key is
+     * cleared.
+     *
+     * Only clears active voice controls or reconnects the Google backend when the active profile
+     * uses [TtsBackendId.GOOGLE], so saving or clearing a key never switches a Piper profile.
+     */
     private fun applyGoogleApiKey() {
         val apiKey = String(googleApiKeyField.password).trim()
         googleApiKeyField.text = apiKey
         ConfigService.userSettings.googleApiKey = apiKey
         ConfigService.saveUserSettings()
-        refreshGoogleHint()
+        val isGoogleActive = ConfigService.userSettings.activeProfile.backend == TtsBackendId.GOOGLE
         if (apiKey.isEmpty()) {
-            loadJob?.cancel()
-            ttsProvider.invalidate()
-            ttsService = null
-            setVoiceControlsEnabled(false, capabilities = VoiceCapabilities())
-            showError("Google Cloud API key cleared. Paste a key to load voices.")
+            showGoogleHint("API key cleared.${if (isGoogleActive) " Paste a key to load voices." else ""}", Theme.error)
+            if (isGoogleActive) {
+                loadJob?.cancel()
+                ttsProvider.invalidate()
+                ttsService = null
+                setVoiceControlsEnabled(false, capabilities = VoiceCapabilities())
+                showError("Google Cloud API key cleared. Paste a key to load voices.")
+            }
             return
         }
-        switchBackend(TtsBackendId.GOOGLE)
+        if (isGoogleActive) {
+            showGoogleHint("Connecting…", Theme.muted)
+            switchBackend(TtsBackendId.GOOGLE) { error ->
+                if (error != null) {
+                    showGoogleHint(error, Theme.error)
+                } else {
+                    showGoogleHint("Connected.", Theme.muted)
+                }
+            }
+        } else if (googleHintLabel.isVisible) {
+            clearGoogleHint()
+            resizeFrame()
+        }
     }
 
-    /** Recomputes the window height for the fixed [CONTENT_WIDTH] after toggling sections. */
+    /** Shows wrapped [message] beside the Google Cloud API key controls using [color]. */
+    private fun showGoogleHint(
+        message: String,
+        color: java.awt.Color,
+    ) {
+        googleHintLabel.foreground = color
+        googleHintLabel.text = message
+        googleHintLabel.toolTipText = message
+        googleHintLabel.isVisible = true
+        resizeFrame()
+    }
+
+    /** Hides the Google Cloud API key status message and clears its tooltip. */
+    private fun clearGoogleHint() {
+        googleHintLabel.text = ""
+        googleHintLabel.toolTipText = null
+        googleHintLabel.isVisible = false
+    }
+
+    /**
+     * Sizes both tab scroll panes to the tallest tab's preferred height, capped via
+     * [computeCappedViewportHeight] so the window fits on smaller/scaled screens and never jumps
+     * when switching tabs.
+     */
     private fun resizeFrame() {
-        contentPanel.preferredSize = null
-        val measured = contentPanel.preferredSize
-        contentPanel.preferredSize = Dimension(CONTENT_WIDTH, measured.height)
-        frame.pack()
+        if (googleHintLabel.isVisible) {
+            val hintWidth = (googlePanel.width - 20).coerceAtLeast(CONTENT_WIDTH - 64)
+            googleHintLabel.preferredSize = null
+            googleHintLabel.setSize(hintWidth, Short.MAX_VALUE.toInt())
+        }
+        profilePanel.preferredSize = null
+        generalPanel.preferredSize = null
+        val contentHeight = maxOf(profilePanel.preferredSize.height, generalPanel.preferredSize.height)
+
+        val toolkit = Toolkit.getDefaultToolkit()
+        val gc = frame.graphicsConfiguration
+        val usableScreenHeight =
+            if (gc != null) {
+                val insets = toolkit.getScreenInsets(gc)
+                gc.bounds.height - insets.top - insets.bottom
+            } else {
+                toolkit.screenSize.height
+            }
+
+        val selectedScrollPane = (tabbedPane.selectedComponent as? JScrollPane) ?: profileScrollPane
+        if (selectedScrollPane.height == 0) {
+            profileScrollPane.preferredSize = Dimension(CONTENT_WIDTH, MIN_VIEWPORT_HEIGHT)
+            generalScrollPane.preferredSize = Dimension(CONTENT_WIDTH, MIN_VIEWPORT_HEIGHT)
+            frame.pack()
+        }
+
+        val chromeHeight = (frame.height - selectedScrollPane.height).coerceAtLeast(0)
+        val viewportHeight =
+            computeCappedViewportHeight(
+                contentHeight = contentHeight,
+                chromeHeight = chromeHeight,
+                usableScreenHeight = usableScreenHeight,
+            )
+        val targetSize = Dimension(CONTENT_WIDTH, viewportHeight)
+        val sizeChanged =
+            profileScrollPane.preferredSize != targetSize || generalScrollPane.preferredSize != targetSize
+        profileScrollPane.preferredSize = Dimension(targetSize)
+        generalScrollPane.preferredSize = Dimension(targetSize)
+        if (sizeChanged) {
+            frame.pack()
+        }
+        profilePanel.revalidate()
+        profilePanel.repaint()
+        generalPanel.revalidate()
+        generalPanel.repaint()
     }
 
-    /** Switches the active backend via [ttsProvider] and reloads voice controls. */
-    private fun switchBackend(backendId: TtsBackendId) {
+    /**
+     * Switches the active backend via [ttsProvider] and reloads voice controls.
+     *
+     * @param backendId Backend to activate.
+     * @param onResult Optional callback invoked with `null` on success or the error message on
+     *   failure (not called if superseded/cancelled).
+     */
+    private fun switchBackend(
+        backendId: TtsBackendId,
+        onResult: ((error: String?) -> Unit)? = null,
+    ) {
         loadJob?.cancel()
         ttsService = null
         setVoiceControlsEnabled(
@@ -794,6 +1091,9 @@ class SettingsWindow(
                     "Pitch adjustment is not supported by the selected backend."
                 },
         )
+        if (onResult == null) {
+            clearGoogleHint()
+        }
         updateBackendPanels(backendId)
 
         loadJob =
@@ -802,15 +1102,21 @@ class SettingsWindow(
                 statusLabel.text = "Switching to ${backendId.displayName}…"
                 try {
                     val service = ttsProvider.switchBackend(backendId)
+                    if (!isActive) return@launch
                     applyLoadedService(service)
+                    if (!isActive) return@launch
+                    onResult?.invoke(null)
                     if (backendId == TtsBackendId.PIPER && piperCatalog.isEmpty() && piperJob?.isActive != true) {
                         loadPiperCatalog()
                     }
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Exception) {
+                    if (!isActive) return@launch
                     LOGGER.warn("Failed to switch backend to $backendId", e)
-                    showError("Couldn't switch to ${backendId.displayName}: ${e.message ?: e.javaClass.simpleName}")
+                    val message = "Couldn't switch to ${backendId.displayName}: ${e.message ?: e.javaClass.simpleName}"
+                    showError(message)
+                    onResult?.invoke(message)
                 }
             }
     }
@@ -859,7 +1165,7 @@ class SettingsWindow(
         applyVoiceCapabilities(service, hasVoices)
         if (!hasVoices && service.backendId == TtsBackendId.PIPER) {
             statusLabel.foreground = Theme.muted
-            statusLabel.text = "Download the Piper runtime and a voice model above."
+            statusLabel.text = "Download the Piper runtime and a voice model in the General tab."
         } else {
             clearStatus()
         }
@@ -868,7 +1174,7 @@ class SettingsWindow(
     /** Refreshes the runtime status label and button text from local disk. */
     private fun refreshPiperRuntimeStatus() {
         val installed = piperManager.isRuntimeInstalled()
-        piperRuntimeLabel.text = if (installed) "Runtime: Installed (piper1-gpl)" else "Runtime: Not installed (needs Python 3)"
+        piperRuntimeLabel.text = if (installed) "Runtime installed" else "Runtime missing. Requires Python 3."
         piperRuntimeLabel.foreground = if (installed) Theme.muted else Theme.error
         piperRuntimeButton.text = if (installed) "Update runtime" else "Install runtime"
     }
@@ -919,7 +1225,7 @@ class SettingsWindow(
                         }
                     setItems(piperLanguageFilterBox, languages, preferredFilter)
                     applyPiperCatalogFilter()
-                    setPiperHint("Select a voice model to download.", Theme.muted)
+                    clearPiperHint()
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Exception) {
@@ -1075,6 +1381,7 @@ class SettingsWindow(
         expectedProfileId: String? = null,
         reconcileActiveIfMissing: Boolean = false,
     ) {
+        if (ConfigService.userSettings.activeProfile.backend != TtsBackendId.PIPER) return
         val service = ttsService ?: ttsProvider.get()
         if (service.backendId != TtsBackendId.PIPER) return
         withContext(Dispatchers.IO) {
@@ -1112,6 +1419,8 @@ class SettingsWindow(
         }
         piperHintLabel.foreground = Theme.muted
         piperHintLabel.text = prefix
+        piperHintLabel.toolTipText = prefix
+        piperHintLabel.isVisible = true
     }
 
     /** Enables or disables Piper download controls and toggles progress bar visibility. */
@@ -1140,7 +1449,7 @@ class SettingsWindow(
         resizeFrame()
     }
 
-    /** Updates the status hint inside the Piper downloads panel. */
+    /** Updates the status hint inside the Piper downloads panel and ensures it is visible. */
     private fun setPiperHint(
         text: String,
         color: java.awt.Color,
@@ -1148,6 +1457,14 @@ class SettingsWindow(
         piperHintLabel.foreground = color
         piperHintLabel.text = text
         piperHintLabel.toolTipText = text
+        piperHintLabel.isVisible = true
+    }
+
+    /** Hides the Piper downloads status line when there is no active message to report. */
+    private fun clearPiperHint() {
+        piperHintLabel.text = " "
+        piperHintLabel.toolTipText = null
+        piperHintLabel.isVisible = false
     }
 
     /**
@@ -1271,6 +1588,68 @@ class SettingsWindow(
 
     /** Formats a byte count as a compact MB string for download labels. */
     private fun formatSize(bytes: Long): String = "%.1f MB".format(Locale.ROOT, bytes / (1024.0 * 1024.0))
+
+    /** Minimal 14x14 vector info (`i`) icon painted symmetrically in [Theme.muted]. */
+    private object InfoIcon : Icon {
+        private const val SIZE = 14
+
+        override fun getIconWidth(): Int = SIZE
+
+        override fun getIconHeight(): Int = SIZE
+
+        override fun paintIcon(
+            c: Component?,
+            g: Graphics,
+            x: Int,
+            y: Int,
+        ) {
+            val g2 = g.create() as Graphics2D
+            try {
+                g2.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON)
+                g2.setRenderingHint(RenderingHints.KEY_STROKE_CONTROL, RenderingHints.VALUE_STROKE_PURE)
+                g2.color = Theme.muted
+                val stroke = 1.2
+                val pad = stroke / 2.0
+                val diameter = SIZE - stroke
+                g2.stroke = BasicStroke(stroke.toFloat())
+                g2.draw(Ellipse2D.Double(x + pad, y + pad, diameter, diameter))
+
+                val centerX = x + SIZE / 2.0
+                val dotSize = 1.6
+                g2.fill(Ellipse2D.Double(centerX - dotSize / 2.0, y + 3.3, dotSize, dotSize))
+                val stemWidth = 1.3
+                g2.fill(RoundRectangle2D.Double(centerX - stemWidth / 2.0, y + 6.2, stemWidth, 4.5, 0.8, 0.8))
+            } finally {
+                g2.dispose()
+            }
+        }
+    }
+
+    /**
+     * Vertical [GridBagLayout] panel that tracks the scroll viewport width so horizontal scrolling
+     * is never needed and controls expand cleanly whether or not the vertical scrollbar is shown.
+     */
+    private class ScrollablePanel :
+        JPanel(GridBagLayout()),
+        Scrollable {
+        override fun getPreferredScrollableViewportSize(): Dimension = preferredSize
+
+        override fun getScrollableUnitIncrement(
+            visibleRect: Rectangle?,
+            orientation: Int,
+            direction: Int,
+        ): Int = 16
+
+        override fun getScrollableBlockIncrement(
+            visibleRect: Rectangle?,
+            orientation: Int,
+            direction: Int,
+        ): Int = visibleRect?.height ?: 16
+
+        override fun getScrollableTracksViewportWidth(): Boolean = true
+
+        override fun getScrollableTracksViewportHeight(): Boolean = false
+    }
 
     /** Renders profiles in the profile selector by their display name. */
     private inner class ProfileRenderer : DefaultListCellRenderer() {
