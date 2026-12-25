@@ -5,6 +5,7 @@ import kotlin.test.assertEquals
 
 /** Unit tests for the settings window height-capping helper [computeCappedViewportHeight]. */
 class SettingsWindowLayoutTest {
+    /** Verifies content shorter than both height caps is returned unchanged. */
     @Test
     fun `returns content height untouched when total fits under both caps`() {
         val result =
@@ -16,6 +17,7 @@ class SettingsWindowLayoutTest {
         assertEquals(400, result)
     }
 
+    /** Verifies large displays cap the viewport so total frame height matches [MAX_WINDOW_HEIGHT]. */
     @Test
     fun `caps viewport so total window height matches maxWindowHeight on large screens`() {
         val chrome = 72
@@ -35,6 +37,7 @@ class SettingsWindowLayoutTest {
         assertEquals(MAX_WINDOW_HEIGHT - chrome, result1440p)
     }
 
+    /** Verifies smaller or scaled displays cap the viewport at [MAX_SCREEN_HEIGHT_RATIO] of usable height. */
     @Test
     fun `caps viewport using usable screen height ratio on smaller or scaled screens`() {
         val usableScreenHeight = 640
@@ -49,6 +52,7 @@ class SettingsWindowLayoutTest {
         assertEquals(expectedCap, result)
     }
 
+    /** Verifies extremely short displays floor the maximum viewport at [MIN_VIEWPORT_HEIGHT]. */
     @Test
     fun `floors viewport height at MIN_VIEWPORT_HEIGHT on extremely short screens`() {
         val result =
@@ -60,6 +64,7 @@ class SettingsWindowLayoutTest {
         assertEquals(MIN_VIEWPORT_HEIGHT, result)
     }
 
+    /** Verifies zero content height and zero chrome height are handled without underflow. */
     @Test
     fun `handles zero content height and zero chrome height cleanly`() {
         assertEquals(
@@ -80,6 +85,7 @@ class SettingsWindowLayoutTest {
         )
     }
 
+    /** Verifies callers can override the hard window height ceiling via `maxWindowHeight`. */
     @Test
     fun `respects custom maxWindowHeight parameter`() {
         val result =

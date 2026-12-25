@@ -22,6 +22,7 @@ import org.slf4j.LoggerFactory
 import java.awt.BasicStroke
 import java.awt.BorderLayout
 import java.awt.Component
+import java.awt.Cursor
 import java.awt.Dimension
 import java.awt.FlowLayout
 import java.awt.Graphics
@@ -29,12 +30,14 @@ import java.awt.Graphics2D
 import java.awt.GridBagConstraints
 import java.awt.GridBagLayout
 import java.awt.Insets
+import java.awt.KeyboardFocusManager
 import java.awt.Rectangle
 import java.awt.RenderingHints
 import java.awt.Toolkit
 import java.awt.datatransfer.StringSelection
 import java.awt.geom.Ellipse2D
 import java.awt.geom.RoundRectangle2D
+import java.beans.PropertyChangeListener
 import java.util.Locale
 import javax.swing.BorderFactory
 import javax.swing.Box
@@ -52,6 +55,7 @@ import javax.swing.JList
 import javax.swing.JOptionPane
 import javax.swing.JPanel
 import javax.swing.JPasswordField
+import javax.swing.JPopupMenu
 import javax.swing.JProgressBar
 import javax.swing.JScrollPane
 import javax.swing.JSeparator
@@ -60,7 +64,7 @@ import javax.swing.JTextArea
 import javax.swing.JTextField
 import javax.swing.JToggleButton
 import javax.swing.Scrollable
-import javax.swing.SwingConstants
+import javax.swing.SwingUtilities
 import javax.swing.ToolTipManager
 import javax.swing.WindowConstants
 
@@ -256,12 +260,34 @@ class SettingsWindow(
     private var installedKeysJob: Job? = null
     private var piperCatalog: List<PiperVoiceInfo> = emptyList()
     private var installedPiperKeys: Set<String> = emptySet()
+    private val focusScrollListener =
+        PropertyChangeListener { evt ->
+            val owner = evt.newValue as? Component ?: return@PropertyChangeListener
+            if (!frame.isVisible) return@PropertyChangeListener
+            val targetPanel =
+                when {
+                    SwingUtilities.isDescendingFrom(owner, profilePanel) -> profilePanel
+                    SwingUtilities.isDescendingFrom(owner, generalPanel) -> generalPanel
+                    else -> return@PropertyChangeListener
+                }
+            val parent = owner.parent ?: return@PropertyChangeListener
+            val bounds = SwingUtilities.convertRectangle(parent, owner.bounds, targetPanel)
+            targetPanel.scrollRectToVisible(
+                Rectangle(bounds.x, (bounds.y - 8).coerceAtLeast(0), bounds.width, bounds.height + 16),
+            )
+        }
 
     init {
         frame.defaultCloseOperation = WindowConstants.HIDE_ON_CLOSE
         frame.iconImages = listOf(SpeakerIcon.image(16), SpeakerIcon.image(32), SpeakerIcon.image(64))
         frame.isResizable = false
         ToolTipManager.sharedInstance().initialDelay = 200
+        frame.addPropertyChangeListener("graphicsConfiguration") {
+            if (frame.isDisplayable) {
+                resizeFrame()
+            }
+        }
+        KeyboardFocusManager.getCurrentKeyboardFocusManager().addPropertyChangeListener("focusOwner", focusScrollListener)
         buildContent()
         wireControls()
         showInitialValues()
@@ -324,6 +350,8 @@ class SettingsWindow(
         } finally {
             populating = false
         }
+        googleHintLabel.isVisible = false
+        googleHintLabel.toolTipText = null
         updateBackendPanels(profile.backend)
         loadJob?.cancel()
         ttsService = null
@@ -387,6 +415,7 @@ class SettingsWindow(
 
     /** Releases the window. The instance must not be used afterwards. */
     fun dispose() {
+        KeyboardFocusManager.getCurrentKeyboardFocusManager().removePropertyChangeListener("focusOwner", focusScrollListener)
         installedKeysJob?.cancel()
         piperJob?.cancel()
         loadJob?.cancel()
@@ -407,7 +436,7 @@ class SettingsWindow(
                 "tabInsets: 2,12,2,12; tabAreaInsets: 8,16,0,16; " +
                 "selectedBackground: \$Panel.background; foreground: #9e9e9e; " +
                 "selectedForeground: \$Label.foreground; hoverForeground: \$Label.foreground; " +
-                "focusColor: #00000000; showTabSeparators: false",
+                "focusColor: #52565a; showTabSeparators: false",
         )
         tabbedPane.addTab("Profile", profileScrollPane)
         tabbedPane.addTab("General", generalScrollPane)
@@ -653,10 +682,11 @@ class SettingsWindow(
         }
 
     /**
-     * Pairs [control] with a small `i` info icon that shows [tooltip] on hover.
+     * Pairs [control] with a focusable `i` info button that shows [tooltip] on hover and opens a
+     * popup on click, Enter, or Space.
      *
      * @param control Label or checkbox that the info icon describes.
-     * @param tooltip Short help text shown when hovering over the `i` icon.
+     * @param tooltip Short help text shown on hover or keyboard activation.
      * @return Row panel aligned to the leading edge with no extra outer padding.
      */
     private fun labelWithHelp(
@@ -667,17 +697,55 @@ class SettingsWindow(
             layout = BoxLayout(this, BoxLayout.X_AXIS)
             isOpaque = false
             add(control)
-            add(Box.createHorizontalStrut(6))
+            add(Box.createHorizontalStrut(4))
             add(
-                JLabel(InfoIcon).apply {
+                JButton(InfoIcon).apply {
                     toolTipText = tooltip
+                    isContentAreaFilled = false
+                    cursor = Cursor.getPredefinedCursor(Cursor.HAND_CURSOR)
+                    margin = Insets(0, 0, 0, 0)
+                    putClientProperty(
+                        FlatClientProperties.STYLE,
+                        "background: #00000000; hoverBackground: #00000000; pressedBackground: #00000000; " +
+                            "borderColor: #00000000; hoverBorderColor: #00000000; focusedBorderColor: #7a7e85; " +
+                            "borderWidth: 1; innerFocusWidth: 0; focusWidth: 0; arc: 4; margin: 2,2,2,2",
+                    )
                     accessibleContext.accessibleName = "Info"
                     accessibleContext.accessibleDescription = tooltip
-                    verticalAlignment = SwingConstants.CENTER
+                    addActionListener { showHelpPopup(this, tooltip) }
                 },
             )
             add(Box.createHorizontalGlue())
         }
+
+    /**
+     * Opens a lightweight popup anchored below [anchor] containing wrapped [text] for keyboard
+     * and click access to inline help.
+     *
+     * @param anchor Component the popup is aligned beneath.
+     * @param text Help text to display.
+     */
+    private fun showHelpPopup(
+        anchor: Component,
+        text: String,
+    ) {
+        val area =
+            JTextArea(text).apply {
+                isEditable = false
+                isFocusable = false
+                lineWrap = true
+                wrapStyleWord = true
+                isOpaque = false
+                font = font.deriveFont(12f)
+                border = BorderFactory.createEmptyBorder(6, 8, 6, 8)
+                setSize(260, Short.MAX_VALUE.toInt())
+                preferredSize = Dimension(260, preferredSize.height)
+            }
+        JPopupMenu().apply {
+            add(area)
+            show(anchor, 0, anchor.height + 2)
+        }
+    }
 
     /** Wraps [component] in a row that aligns it to the trailing edge. */
     private fun trailing(component: JComponent): JPanel =
@@ -895,15 +963,7 @@ class SettingsWindow(
         ConfigService.saveUserSettings()
         val isGoogleActive = ConfigService.userSettings.activeProfile.backend == TtsBackendId.GOOGLE
         if (apiKey.isEmpty()) {
-            googleHintLabel.foreground = Theme.error
-            googleHintLabel.text =
-                if (isGoogleActive) {
-                    "API key cleared. Paste a key to load voices."
-                } else {
-                    "API key cleared."
-                }
-            googleHintLabel.isVisible = true
-            resizeFrame()
+            showGoogleHint("API key cleared.${if (isGoogleActive) " Paste a key to load voices." else ""}", Theme.error)
             if (isGoogleActive) {
                 loadJob?.cancel()
                 ttsProvider.invalidate()
@@ -913,12 +973,34 @@ class SettingsWindow(
             }
             return
         }
-        if (googleHintLabel.isVisible) {
+        if (isGoogleActive) {
+            showGoogleHint("Connecting…", Theme.muted)
+            switchBackend(TtsBackendId.GOOGLE) { error ->
+                if (error != null) {
+                    showGoogleHint(error, Theme.error)
+                } else {
+                    showGoogleHint("Connected.", Theme.muted)
+                }
+            }
+        } else if (googleHintLabel.isVisible) {
             googleHintLabel.isVisible = false
+            googleHintLabel.toolTipText = null
             resizeFrame()
         }
-        if (isGoogleActive) {
-            switchBackend(TtsBackendId.GOOGLE)
+    }
+
+    /** Shows [message] beside the Google Cloud API key controls using [color]. */
+    private fun showGoogleHint(
+        message: String,
+        color: java.awt.Color,
+    ) {
+        val wasVisible = googleHintLabel.isVisible
+        googleHintLabel.foreground = color
+        googleHintLabel.text = message
+        googleHintLabel.toolTipText = message
+        googleHintLabel.isVisible = true
+        if (!wasVisible) {
+            resizeFrame()
         }
     }
 
@@ -970,8 +1052,17 @@ class SettingsWindow(
         generalPanel.repaint()
     }
 
-    /** Switches the active backend via [ttsProvider] and reloads voice controls. */
-    private fun switchBackend(backendId: TtsBackendId) {
+    /**
+     * Switches the active backend via [ttsProvider] and reloads voice controls.
+     *
+     * @param backendId Backend to activate.
+     * @param onResult Optional callback invoked with `null` on success or the error message on
+     *   failure (not called if superseded/cancelled).
+     */
+    private fun switchBackend(
+        backendId: TtsBackendId,
+        onResult: ((error: String?) -> Unit)? = null,
+    ) {
         loadJob?.cancel()
         ttsService = null
         setVoiceControlsEnabled(
@@ -993,6 +1084,7 @@ class SettingsWindow(
                 try {
                     val service = ttsProvider.switchBackend(backendId)
                     applyLoadedService(service)
+                    onResult?.invoke(null)
                     if (backendId == TtsBackendId.PIPER && piperCatalog.isEmpty() && piperJob?.isActive != true) {
                         loadPiperCatalog()
                     }
@@ -1000,7 +1092,9 @@ class SettingsWindow(
                     throw e
                 } catch (e: Exception) {
                     LOGGER.warn("Failed to switch backend to $backendId", e)
-                    showError("Couldn't switch to ${backendId.displayName}: ${e.message ?: e.javaClass.simpleName}")
+                    val message = "Couldn't switch to ${backendId.displayName}: ${e.message ?: e.javaClass.simpleName}"
+                    showError(message)
+                    onResult?.invoke(message)
                 }
             }
     }
@@ -1265,6 +1359,7 @@ class SettingsWindow(
         expectedProfileId: String? = null,
         reconcileActiveIfMissing: Boolean = false,
     ) {
+        if (ConfigService.userSettings.activeProfile.backend != TtsBackendId.PIPER) return
         val service = ttsService ?: ttsProvider.get()
         if (service.backendId != TtsBackendId.PIPER) return
         withContext(Dispatchers.IO) {
