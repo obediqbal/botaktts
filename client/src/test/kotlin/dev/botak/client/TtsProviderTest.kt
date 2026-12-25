@@ -2,7 +2,9 @@ package dev.botak.client
 
 import dev.botak.core.services.TTSService
 import dev.botak.core.services.TtsBackendId
+import io.mockk.every
 import io.mockk.mockk
+import io.mockk.verify
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -153,5 +155,52 @@ class TtsProviderTest {
             assertSame(stale, inFlight.await())
             assertSame(fresh, provider.get())
             assertEquals(2, calls.get())
+        }
+
+    @Test
+    fun `syncWithActiveProfile reuses cached service on same backend and syncs it`() =
+        runBlocking {
+            val googleService = mockk<TTSService>(relaxed = true)
+            every { googleService.backendId } returns TtsBackendId.GOOGLE
+            val calls = AtomicInteger()
+            val provider =
+                TtsProvider(
+                    readActiveBackend = { TtsBackendId.GOOGLE },
+                    persistActiveBackend = {},
+                ) {
+                    calls.incrementAndGet()
+                    googleService
+                }
+
+            assertSame(googleService, provider.get())
+            assertSame(googleService, provider.syncWithActiveProfile())
+            assertEquals(1, calls.get())
+            verify(exactly = 1) { googleService.syncFromActiveProfile() }
+        }
+
+    @Test
+    fun `syncWithActiveProfile replaces cached service when active backend changes`() =
+        runBlocking {
+            val googleService = mockk<TTSService>(relaxed = true)
+            every { googleService.backendId } returns TtsBackendId.GOOGLE
+            val piperService = mockk<TTSService>(relaxed = true)
+            every { piperService.backendId } returns TtsBackendId.PIPER
+            var activeBackend = TtsBackendId.GOOGLE
+            val requested = mutableListOf<TtsBackendId>()
+            val provider =
+                TtsProvider(
+                    readActiveBackend = { activeBackend },
+                    persistActiveBackend = {},
+                ) { id ->
+                    requested.add(id)
+                    if (id == TtsBackendId.GOOGLE) googleService else piperService
+                }
+
+            assertSame(googleService, provider.get())
+            activeBackend = TtsBackendId.PIPER
+            assertSame(piperService, provider.syncWithActiveProfile())
+            assertSame(piperService, provider.get())
+            assertEquals(listOf(TtsBackendId.GOOGLE, TtsBackendId.PIPER), requested)
+            verify(exactly = 0) { googleService.syncFromActiveProfile() }
         }
 }

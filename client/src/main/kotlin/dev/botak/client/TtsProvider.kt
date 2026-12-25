@@ -16,18 +16,19 @@ import kotlinx.coroutines.withContext
  * (for Piper). The windows therefore ask for the service through [get] from a coroutine instead of
  * constructing it while building the UI. A failed attempt is not cached: the next call tries
  * again. Calling [switchBackend] persists the new choice, discards the cached service, and creates
- * one for the requested [TtsBackendId]. Calling [invalidate] discards the cached service without
- * changing the active backend.
+ * one for the requested [TtsBackendId]. Calling [syncWithActiveProfile] refreshes the cached
+ * service in place when the active profile uses the same backend, or replaces it when the backend
+ * differs. Calling [invalidate] discards the cached service without changing the active backend.
  *
  * @param factory Builds the service for a given [TtsBackendId]; overridable so tests can supply a
  *   fake or failing factory.
- * @param readActiveBackend Supplies the currently persisted [TtsBackendId].
- * @param persistActiveBackend Saves a newly selected [TtsBackendId].
+ * @param readActiveBackend Supplies the currently persisted [TtsBackendId] for the active profile.
+ * @param persistActiveBackend Saves a newly selected [TtsBackendId] for the active profile.
  */
 class TtsProvider(
-    private val readActiveBackend: () -> TtsBackendId = { ConfigService.userSettings.backend },
+    private val readActiveBackend: () -> TtsBackendId = { ConfigService.userSettings.activeProfile.backend },
     private val persistActiveBackend: (TtsBackendId) -> Unit = { id ->
-        ConfigService.userSettings.backend = id
+        ConfigService.userSettings.activeProfile.backend = id
         ConfigService.saveUserSettings()
     },
     private val factory: (TtsBackendId) -> TTSService = { id -> TTSService(createTtsBackend(id)) },
@@ -69,6 +70,33 @@ class TtsProvider(
                     ++generation
                 }
             createAndCache(backendId, startGen)
+        }
+
+    /**
+     * Synchronizes the cached [TTSService] with the currently active profile.
+     *
+     * When a service is already cached for the active profile's backend, calls
+     * [TTSService.syncFromActiveProfile] and returns it without recreating the backend or
+     * refetching voices. Otherwise discards any cached service, advances the generation counter,
+     * and creates a fresh service for the active backend.
+     *
+     * @return the ready-to-use [TTSService] aligned with the active profile.
+     * @throws Exception whatever the backend factory throws when initialization fails.
+     */
+    suspend fun syncWithActiveProfile(): TTSService =
+        mutex.withLock {
+            val activeBackend = readActiveBackend()
+            val current = service
+            if (current != null && current.backendId == activeBackend) {
+                withContext(Dispatchers.IO) { current.syncFromActiveProfile() }
+                return@withLock current
+            }
+            val startGen =
+                synchronized(cacheLock) {
+                    service = null
+                    ++generation
+                }
+            createAndCache(activeBackend, startGen)
         }
 
     /**

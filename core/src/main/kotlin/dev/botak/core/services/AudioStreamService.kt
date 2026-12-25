@@ -29,8 +29,6 @@ import kotlin.math.min
 class AudioStreamService {
     companion object {
         private val LOGGER = LoggerFactory.getLogger(AudioStreamService::class.java)
-        private val USER_SETTINGS = ConfigService.userSettings
-
         /**
          * Generic Windows DirectSound alias that forwards to the OS default output device.
          *
@@ -40,11 +38,15 @@ class AudioStreamService {
         private const val DEFAULT_OUTPUT_ALIAS = "Primary Sound Driver"
     }
 
+    /** The currently active voice profile in [ConfigService.userSettings]. */
+    private val activeProfile: ConfigService.Profile
+        get() = ConfigService.userSettings.activeProfile
+
     /**
      * Linear volume gain applied to each audio chunk before playback.
      * Must be in the range `0.0..2.0` (`1.0` is the original volume).
      */
-    var volumeFactor: Float = USER_SETTINGS.volume
+    var volumeFactor: Float = activeProfile.volume
         set(value) {
             require(value in 0.0..2.0) {
                 "Volume factor must be between 0.0 and 2.0"
@@ -53,9 +55,9 @@ class AudioStreamService {
             field = value
         }
 
-    /** Persists the current [volumeFactor] to user settings. */
+    /** Persists the current [volumeFactor] to the active profile in user settings. */
     fun persistVolumeFactor() {
-        USER_SETTINGS.volume = volumeFactor
+        activeProfile.volume = volumeFactor
         ConfigService.saveUserSettings()
     }
 

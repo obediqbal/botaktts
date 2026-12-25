@@ -357,11 +357,12 @@ class TTSServiceTest {
     @Test
     fun `TTSService init does not write settings file when persisted selection is unchanged`() {
         val originalSettingsFile = ConfigService.settingsFile
-        val originalVoices = ConfigService.userSettings.backendVoices.toMutableMap()
+        val originalProfiles = ConfigService.userSettings.profiles.map { it.copy(backendVoices = it.backendVoices.toMutableMap()) }
+        val originalActiveId = ConfigService.userSettings.activeProfileId
         val tempFile = kotlin.io.path.createTempFile("tts-service-nopersist", ".json").toFile()
         tempFile.delete()
         ConfigService.settingsFile = tempFile
-        ConfigService.userSettings.backendVoices["PIPER"] = VoiceSelection("id-ID", "id_ID-news_tts-medium")
+        ConfigService.userSettings.activeProfile.backendVoices["PIPER"] = VoiceSelection("id-ID", "id_ID-news_tts-medium")
         try {
             val fakeBackend =
                 object : TtsBackend {
@@ -380,8 +381,9 @@ class TTSServiceTest {
             assertEquals("id_ID-news_tts-medium", service.voiceName)
             assertFalse(tempFile.exists())
         } finally {
-            ConfigService.userSettings.backendVoices.clear()
-            ConfigService.userSettings.backendVoices.putAll(originalVoices)
+            ConfigService.userSettings.profiles.clear()
+            ConfigService.userSettings.profiles.addAll(originalProfiles)
+            ConfigService.userSettings.activeProfileId = originalActiveId
             ConfigService.settingsFile = originalSettingsFile
             tempFile.delete()
         }
@@ -390,11 +392,22 @@ class TTSServiceTest {
     @Test
     fun `TTSService delegates synthesis and voice refresh to injected backend`() {
         val originalSettingsFile = ConfigService.settingsFile
-        val originalVoices = ConfigService.userSettings.backendVoices.toMutableMap()
+        val originalProfiles = ConfigService.userSettings.profiles.map { it.copy(backendVoices = it.backendVoices.toMutableMap()) }
+        val originalActiveId = ConfigService.userSettings.activeProfileId
         val tempFile = kotlin.io.path.createTempFile("tts-service-test", ".json").toFile()
         tempFile.delete()
         ConfigService.settingsFile = tempFile
-        ConfigService.userSettings.backendVoices.clear()
+        val piperProfile =
+            ConfigService.Profile(
+                id = "piper-p",
+                name = "Piper",
+                backend = TtsBackendId.PIPER,
+                languageCode = "",
+                voiceName = "",
+            )
+        ConfigService.userSettings.profiles.clear()
+        ConfigService.userSettings.profiles.add(piperProfile)
+        ConfigService.userSettings.activeProfileId = piperProfile.id
         try {
             var voices = listOf<Voice>()
             var lastRequest: SynthesisRequest? = null
@@ -422,6 +435,8 @@ class TTSServiceTest {
             service.refreshVoices()
             assertEquals("id-ID", service.languageCode)
             assertEquals("id_ID-news_tts-medium", service.voiceName)
+            assertEquals("id-ID", piperProfile.languageCode)
+            assertEquals("id_ID-news_tts-medium", piperProfile.voiceName)
 
             val audio = service.synthesize("halo")
             assertEquals(22050, audio.sampleRateHz)
@@ -429,8 +444,100 @@ class TTSServiceTest {
             assertEquals("halo", lastRequest?.text)
             assertEquals("id_ID-news_tts-medium", lastRequest?.voiceName)
         } finally {
-            ConfigService.userSettings.backendVoices.clear()
-            ConfigService.userSettings.backendVoices.putAll(originalVoices)
+            ConfigService.userSettings.profiles.clear()
+            ConfigService.userSettings.profiles.addAll(originalProfiles)
+            ConfigService.userSettings.activeProfileId = originalActiveId
+            ConfigService.settingsFile = originalSettingsFile
+            tempFile.delete()
+        }
+    }
+
+    @Test
+    fun `TTSService edits only active profile and syncFromActiveProfile reuses cached voices`() {
+        val originalSettingsFile = ConfigService.settingsFile
+        val originalProfiles = ConfigService.userSettings.profiles.map { it.copy(backendVoices = it.backendVoices.toMutableMap()) }
+        val originalActiveId = ConfigService.userSettings.activeProfileId
+        val tempFile = kotlin.io.path.createTempFile("tts-service-profiles", ".json").toFile()
+        tempFile.delete()
+        ConfigService.settingsFile = tempFile
+        val profileA =
+            ConfigService.Profile(
+                id = "a",
+                name = "A",
+                backend = TtsBackendId.GOOGLE,
+                languageCode = "id-ID",
+                voiceName = "id-ID-Wavenet-D",
+                pitch = 10.0,
+                speed = 1.0,
+                volume = 1.5f,
+                backendVoices = mutableMapOf("GOOGLE" to VoiceSelection("id-ID", "id-ID-Wavenet-D")),
+            )
+        val profileB =
+            ConfigService.Profile(
+                id = "b",
+                name = "B",
+                backend = TtsBackendId.GOOGLE,
+                languageCode = "en-US",
+                voiceName = "en-US-Wavenet-D",
+                pitch = -3.0,
+                speed = 1.25,
+                volume = 0.8f,
+                backendVoices = mutableMapOf("GOOGLE" to VoiceSelection("en-US", "en-US-Wavenet-D")),
+            )
+        ConfigService.userSettings.profiles.clear()
+        ConfigService.userSettings.profiles.addAll(listOf(profileA, profileB))
+        ConfigService.userSettings.activeProfileId = profileA.id
+        try {
+            var listVoicesCalls = 0
+            val fakeBackend =
+                object : TtsBackend {
+                    override val id: TtsBackendId = TtsBackendId.GOOGLE
+
+                    override fun voiceCapabilities(voiceName: String): VoiceCapabilities =
+                        VoiceCapabilities(supportsSpeed = true, supportsPitch = true)
+
+                    override fun listVoices(): List<Voice> {
+                        listVoicesCalls++
+                        return listOf(
+                            voice("id-ID-Wavenet-D", listOf("id-ID")),
+                            voice("en-US-Wavenet-D", listOf("en-US")),
+                        )
+                    }
+
+                    override fun synthesize(request: SynthesisRequest): SynthesizedAudio = SynthesizedAudio(ByteArray(0), 24000)
+                }
+
+            val service = TTSService(fakeBackend)
+            assertEquals(1, listVoicesCalls)
+            assertEquals(10.0, service.pitch)
+            assertEquals(1.0, service.speed)
+            assertEquals("id-ID-Wavenet-D", service.voiceName)
+
+            // Edit active profile A; profile B must stay untouched.
+            service.pitch = 6.0
+            service.speed = 0.9
+            assertEquals(6.0, profileA.pitch)
+            assertEquals(0.9, profileA.speed)
+            assertEquals(-3.0, profileB.pitch)
+            assertEquals(1.25, profileB.speed)
+
+            // Switch to profile B and sync without writing unchanged values or refetching voices.
+            tempFile.delete()
+            ConfigService.userSettings.activeProfileId = profileB.id
+            service.syncFromActiveProfile()
+
+            assertEquals(1, listVoicesCalls)
+            assertFalse(tempFile.exists(), "syncFromActiveProfile should not persist when selection is unchanged")
+            assertEquals(-3.0, service.pitch)
+            assertEquals(1.25, service.speed)
+            assertEquals("en-US", service.languageCode)
+            assertEquals("en-US-Wavenet-D", service.voiceName)
+            assertEquals(6.0, profileA.pitch)
+            assertEquals(0.9, profileA.speed)
+        } finally {
+            ConfigService.userSettings.profiles.clear()
+            ConfigService.userSettings.profiles.addAll(originalProfiles)
+            ConfigService.userSettings.activeProfileId = originalActiveId
             ConfigService.settingsFile = originalSettingsFile
             tempFile.delete()
         }

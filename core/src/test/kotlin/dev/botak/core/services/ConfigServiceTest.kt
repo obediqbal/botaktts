@@ -42,17 +42,71 @@ class ConfigServiceTest {
     /** Snapshot of the real production settings file, restored in [afterTest]. */
     private lateinit var originalSettingsFile: File
 
+    /** Snapshot of [ConfigService.userSettings] state, restored in [afterTest]. */
+    private var originalActiveProfileId: String = ""
+    private var originalProfiles: List<ConfigService.Profile> = emptyList()
+    private var originalSubtitlesEnabled: Boolean = false
+    private var originalGoogleApiKey: String = ""
+
     /** Shared mapper used to validate JSON written to disk. */
     private val objectMapper = ObjectMapper()
 
+    /** Deep-copies a [ConfigService.Profile] for test isolation. */
+    private fun copyProfile(p: ConfigService.Profile): ConfigService.Profile = p.copy(backendVoices = p.backendVoices.toMutableMap())
+
+    /** Builds a [ConfigService.Profile] with convenient defaults for tests. */
+    private fun profile(
+        id: String = "p1",
+        name: String = ConfigService.DEFAULT_PROFILE_NAME,
+        backend: TtsBackendId = TtsBackendId.GOOGLE,
+        languageCode: String = "id-ID",
+        voiceName: String = "id-ID-Chirp3-HD-Kore",
+        pitch: Double = 0.0,
+        speed: Double = 1.0,
+        volume: Float = 1.0f,
+        backendVoices: MutableMap<String, VoiceSelection> = mutableMapOf(),
+    ): ConfigService.Profile =
+        ConfigService.Profile(
+            id = id,
+            name = name,
+            backend = backend,
+            languageCode = languageCode,
+            voiceName = voiceName,
+            pitch = pitch,
+            speed = speed,
+            volume = volume,
+            backendVoices = backendVoices,
+        )
+
+    /** Asserts that [actual] matches the single-profile defaults declared in `application.conf`. */
+    private fun assertDefaultSettings(actual: ConfigService.UserSettings) {
+        assertEquals(1, actual.profiles.size)
+        val defaultProfile = actual.profiles.single()
+        assertEquals(defaultProfile.id, actual.activeProfileId)
+        assertEquals(ConfigService.DEFAULT_PROFILE_NAME, defaultProfile.name)
+        assertEquals(TtsBackendId.GOOGLE, defaultProfile.backend)
+        assertEquals(ConfigService.getString("defaults.languageCode"), defaultProfile.languageCode)
+        assertEquals(ConfigService.getString("defaults.voiceName"), defaultProfile.voiceName)
+        assertEquals(ConfigService.getDouble("defaults.pitch"), defaultProfile.pitch)
+        assertEquals(ConfigService.getDouble("defaults.speed"), defaultProfile.speed)
+        assertEquals(ConfigService.getDouble("defaults.volume").toFloat(), defaultProfile.volume)
+        assertFalse(actual.subtitlesEnabled)
+        assertEquals("", actual.googleApiKey)
+    }
+
     /**
-     * Saves the production [ConfigService.settingsFile] reference, creates a fresh temporary
-     * directory, and redirects [ConfigService.settingsFile] to a temp file inside it so tests
-     * never touch real user data.
+     * Saves the production [ConfigService.settingsFile] reference and live settings snapshot,
+     * creates a fresh temporary directory, and redirects [ConfigService.settingsFile] to a temp
+     * file inside it so tests never touch real user data.
      */
     @BeforeTest
     fun beforeTest() {
         originalSettingsFile = ConfigService.settingsFile
+        val live = ConfigService.userSettings
+        originalActiveProfileId = live.activeProfileId
+        originalProfiles = live.profiles.map(::copyProfile)
+        originalSubtitlesEnabled = live.subtitlesEnabled
+        originalGoogleApiKey = live.googleApiKey
         tempDir = Files.createTempDirectory("config-service-test").toAbsolutePath()
         val tempFile = Files.createTempFile(tempDir, "settings", ".json").toFile()
         // start from a clean slate: no leftover bytes from createTempFile
@@ -61,13 +115,18 @@ class ConfigServiceTest {
     }
 
     /**
-     * Restores the original production [ConfigService.settingsFile] reference and deletes the
-     * temporary directory, even if a test failed mid-flight, so production state is never
-     * corrupted.
+     * Restores the original production [ConfigService.settingsFile] reference and live settings,
+     * and deletes the temporary directory, even if a test failed mid-flight.
      */
     @AfterTest
     fun afterTest() {
         try {
+            val live = ConfigService.userSettings
+            live.profiles.clear()
+            live.profiles.addAll(originalProfiles.map(::copyProfile))
+            live.activeProfileId = originalActiveProfileId
+            live.subtitlesEnabled = originalSubtitlesEnabled
+            live.googleApiKey = originalGoogleApiKey
             ConfigService.settingsFile = originalSettingsFile
         } finally {
             // best-effort cleanup of the manual temp directory.
@@ -76,7 +135,7 @@ class ConfigServiceTest {
     }
 
     // ------------------------------------------------------------------
-    // UserSettings data class contract
+    // UserSettings & Profile data class contract
     // ------------------------------------------------------------------
 
     /**
@@ -85,22 +144,8 @@ class ConfigServiceTest {
      */
     @Test
     fun `UserSettings equal instances are equal`() {
-        val a =
-            ConfigService.UserSettings(
-                languageCode = "id-ID",
-                voiceName = "id-ID-Chirp3-HD-Kore",
-                pitch = 0.0,
-                speed = 1.0,
-                volume = 1.0f,
-            )
-        val b =
-            ConfigService.UserSettings(
-                languageCode = "id-ID",
-                voiceName = "id-ID-Chirp3-HD-Kore",
-                pitch = 0.0,
-                speed = 1.0,
-                volume = 1.0f,
-            )
+        val a = ConfigService.UserSettings(activeProfileId = "p1", profiles = mutableListOf(profile()))
+        val b = ConfigService.UserSettings(activeProfileId = "p1", profiles = mutableListOf(profile()))
         assertEquals(a, b)
         assertEquals(a.hashCode(), b.hashCode())
     }
@@ -111,53 +156,40 @@ class ConfigServiceTest {
      */
     @Test
     fun `UserSettings instances differ when a field differs`() {
-        val base =
-            ConfigService.UserSettings(
-                languageCode = "id-ID",
-                voiceName = "id-ID-Chirp3-HD-Kore",
-                pitch = 0.0,
-                speed = 1.0,
-                volume = 1.0f,
-            )
+        val base = ConfigService.UserSettings(activeProfileId = "p1", profiles = mutableListOf(profile()))
+        assertFalse(base == base.copy(activeProfileId = "p2"), "differing activeProfileId should break equality")
         assertFalse(
-            base ==
-                base.copy(languageCode = "en-US"),
-            "differing languageCode should break equality",
+            base == base.copy(profiles = mutableListOf(profile(voiceName = "en-US-Wavenet-D"))),
+            "differing profile voiceName should break equality",
         )
         assertFalse(
-            base ==
-                base.copy(voiceName = "en-US-Wavenet-D"),
-            "differing voiceName should break equality",
+            base == base.copy(profiles = mutableListOf(profile(pitch = 5.0))),
+            "differing profile pitch should break equality",
         )
         assertFalse(
-            base == base.copy(pitch = 5.0),
-            "differing pitch should break equality",
+            base == base.copy(subtitlesEnabled = true),
+            "differing subtitlesEnabled should break equality",
         )
         assertFalse(
-            base == base.copy(speed = 2.0),
-            "differing speed should break equality",
-        )
-        assertFalse(
-            base == base.copy(volume = 0.5f),
-            "differing volume should break equality",
+            base == base.copy(googleApiKey = "key"),
+            "differing googleApiKey should break equality",
         )
     }
 
-    /**
-     * [ConfigService.UserSettings.copy] should produce an instance equal to the original.
-     */
+    /** [ConfigService.UserSettings.copy] should produce an instance equal to the original. */
     @Test
     fun `UserSettings copy produces equal instance`() {
-        val original =
-            ConfigService.UserSettings(
-                languageCode = "id-ID",
-                voiceName = "id-ID-Chirp3-HD-Kore",
-                pitch = 0.0,
-                speed = 1.0,
-                volume = 1.0f,
-            )
-        val copied = original.copy()
-        assertEquals(original, copied)
+        val original = ConfigService.UserSettings(activeProfileId = "p1", profiles = mutableListOf(profile()))
+        assertEquals(original, original.copy())
+    }
+
+    /** [ConfigService.UserSettings.activeProfile] falls back to the first profile when id is unknown. */
+    @Test
+    fun `activeProfile falls back to first profile when activeProfileId does not match`() {
+        val first = profile(id = "first", name = "First")
+        val second = profile(id = "second", name = "Second")
+        val settings = ConfigService.UserSettings(activeProfileId = "missing", profiles = mutableListOf(first, second))
+        assertEquals(first, settings.activeProfile)
     }
 
     /**
@@ -166,19 +198,18 @@ class ConfigServiceTest {
      */
     @Test
     fun `UserSettings componentN values match constructor args`() {
+        val p = profile(id = "p1", name = "Work", languageCode = "en-US", voiceName = "en-US-Wavenet-D")
         val settings =
             ConfigService.UserSettings(
-                languageCode = "en-US",
-                voiceName = "en-US-Wavenet-D",
-                pitch = -4.0,
-                speed = 1.25,
-                volume = 0.75f,
+                activeProfileId = "p1",
+                profiles = mutableListOf(p),
+                subtitlesEnabled = true,
+                googleApiKey = "abc",
             )
-        assertEquals("en-US", settings.component1())
-        assertEquals("en-US-Wavenet-D", settings.component2())
-        assertEquals(-4.0, settings.component3())
-        assertEquals(1.25, settings.component4())
-        assertEquals(0.75f, settings.component5())
+        assertEquals("p1", settings.component1())
+        assertEquals(mutableListOf(p), settings.component2())
+        assertEquals(true, settings.component3())
+        assertEquals("abc", settings.component4())
     }
 
     // ------------------------------------------------------------------
@@ -243,64 +274,57 @@ class ConfigServiceTest {
     // ------------------------------------------------------------------
 
     /**
-     * Saving then loading should reproduce the persisted [ConfigService.UserSettings]
-     * exactly, and the on-disk file should exist and contain the field values as JSON.
+     * Saving then loading should reproduce multiple [ConfigService.Profile] entries and global
+     * settings exactly, while omitting `@JsonIgnore` `activeProfile` and legacy top-level fields.
      */
     @Test
-    fun `saveUserSettings then loadUserSettings round-trips values`() {
-        val expected =
-            ConfigService.UserSettings(
+    fun `saveUserSettings then loadUserSettings round-trips multi-profile json cleanly`() {
+        val p1 =
+            profile(
+                id = "id-1",
+                name = "Cloud ID",
+                backend = TtsBackendId.GOOGLE,
+                languageCode = "id-ID",
+                voiceName = "id-ID-Wavenet-D",
+                pitch = 10.0,
+                speed = 1.0,
+                volume = 1.5f,
+                backendVoices = mutableMapOf("GOOGLE" to VoiceSelection("id-ID", "id-ID-Wavenet-D")),
+            )
+        val p2 =
+            profile(
+                id = "id-2",
+                name = "Local Piper",
+                backend = TtsBackendId.PIPER,
                 languageCode = "en-US",
-                voiceName = "en-US-Wavenet-D",
-                pitch = -4.0,
+                voiceName = "en_US-lessac-medium",
+                pitch = -2.0,
                 speed = 1.25,
                 volume = 0.75f,
+                backendVoices = mutableMapOf("PIPER" to VoiceSelection("en-US", "en_US-lessac-medium")),
             )
-        // mutate the live object, then persist
-        ConfigService.userSettings.languageCode = expected.languageCode
-        ConfigService.userSettings.voiceName = expected.voiceName
-        ConfigService.userSettings.pitch = expected.pitch
-        ConfigService.userSettings.speed = expected.speed
-        ConfigService.userSettings.volume = expected.volume
+        val live = ConfigService.userSettings
+        live.profiles.clear()
+        live.profiles.addAll(listOf(p1, p2))
+        live.activeProfileId = p2.id
+        live.subtitlesEnabled = true
+        live.googleApiKey = "test-key"
 
-        // reset optional fields so round-trip equality holds regardless of prior singleton state
-        val originalBackend = ConfigService.userSettings.backend
-        val originalVoices = ConfigService.userSettings.backendVoices.toMutableMap()
-        val originalGoogleApiKey = ConfigService.userSettings.googleApiKey
-        val originalSpeakerPlayback = ConfigService.userSettings.speakerPlaybackEnabled
-        ConfigService.userSettings.subtitlesEnabled = false
-        ConfigService.userSettings.backend = TtsBackendId.GOOGLE
-        ConfigService.userSettings.backendVoices.clear()
-        ConfigService.userSettings.googleApiKey = ""
-        ConfigService.userSettings.speakerPlaybackEnabled = false
+        ConfigService.saveUserSettings()
 
-        try {
-            ConfigService.saveUserSettings()
+        val file = ConfigService.settingsFile
+        assertTrue(file.exists(), "settings file should have been created by saveUserSettings")
 
-            val file = ConfigService.settingsFile
-            assertTrue(file.exists(), "settings file should have been created by saveUserSettings")
-
-            // the on-disk JSON should be valid and contain the expected field values
-            val rawJson = file.readText()
-
-            @Suppress("UNCHECKED_CAST")
-            val parsed: Map<String, Any?> = objectMapper.readValue(rawJson, Map::class.java) as Map<String, Any?>
-            assertEquals(expected.languageCode, parsed["languageCode"])
-            assertEquals(expected.voiceName, parsed["voiceName"])
-            assertEquals(expected.pitch, (parsed["pitch"] as Number).toDouble())
-            assertEquals(expected.speed, (parsed["speed"] as Number).toDouble())
-            assertEquals(expected.volume, (parsed["volume"] as Number).toFloat())
-
-            // loading should reconstruct an equal UserSettings
-            val reloaded = ConfigService.loadUserSettings()
-            assertEquals(expected, reloaded)
-        } finally {
-            ConfigService.userSettings.backend = originalBackend
-            ConfigService.userSettings.backendVoices.clear()
-            ConfigService.userSettings.backendVoices.putAll(originalVoices)
-            ConfigService.userSettings.googleApiKey = originalGoogleApiKey
-            ConfigService.userSettings.speakerPlaybackEnabled = originalSpeakerPlayback
+        val tree = objectMapper.readTree(file)
+        assertFalse(tree.has("activeProfile"), "activeProfile must be omitted via @JsonIgnore")
+        listOf("languageCode", "voiceName", "pitch", "speed", "volume", "backend", "backendVoices").forEach { legacyKey ->
+            assertFalse(tree.has(legacyKey), "legacy top-level field '$legacyKey' must not be written")
         }
+        assertEquals("id-2", tree["activeProfileId"].asText())
+        assertEquals(2, tree["profiles"].size())
+
+        val reloaded = ConfigService.loadUserSettings()
+        assertEquals(live, reloaded)
     }
 
     // ------------------------------------------------------------------
@@ -309,7 +333,7 @@ class ConfigServiceTest {
 
     /**
      * When the settings file does not exist, [ConfigService.loadUserSettings] should
-     * return the defaults declared in `application.conf`.
+     * return a single Default profile built from `application.conf`.
      */
     @Test
     fun `loadUserSettings returns defaults when file is missing`() {
@@ -317,17 +341,7 @@ class ConfigServiceTest {
         assertFalse(missingFile.exists())
         ConfigService.settingsFile = missingFile
 
-        val loaded = ConfigService.loadUserSettings()
-
-        val expected =
-            ConfigService.UserSettings(
-                languageCode = ConfigService.getString("defaults.languageCode"),
-                voiceName = ConfigService.getString("defaults.voiceName"),
-                pitch = ConfigService.getDouble("defaults.pitch"),
-                speed = ConfigService.getDouble("defaults.speed"),
-                volume = ConfigService.getDouble("defaults.volume").toFloat(),
-            )
-        assertEquals(expected, loaded)
+        assertDefaultSettings(ConfigService.loadUserSettings())
     }
 
     /**
@@ -341,17 +355,73 @@ class ConfigServiceTest {
         garbageFile.writeText("{ this is :: not valid json !!!")
         ConfigService.settingsFile = garbageFile
 
-        val loaded = ConfigService.loadUserSettings()
+        assertDefaultSettings(ConfigService.loadUserSettings())
+    }
 
-        val expected =
-            ConfigService.UserSettings(
-                languageCode = ConfigService.getString("defaults.languageCode"),
-                voiceName = ConfigService.getString("defaults.voiceName"),
-                pitch = ConfigService.getDouble("defaults.pitch"),
-                speed = ConfigService.getDouble("defaults.speed"),
-                volume = ConfigService.getDouble("defaults.volume").toFloat(),
-            )
-        assertEquals(expected, loaded)
+    /** Missing or unknown `activeProfileId` falls back to the first parsed profile. */
+    @Test
+    fun `loadUserSettings falls back to first profile when activeProfileId does not match`() {
+        ConfigService.settingsFile.writeText(
+            """
+            {
+              "activeProfileId": "nonexistent",
+              "profiles": [
+                {"id": "first", "name": "First", "languageCode": "id-ID", "voiceName": "id-ID-Wavenet-D",
+                 "pitch": 0.0, "speed": 1.0, "volume": 1.0},
+                {"id": "second", "name": "Second", "languageCode": "en-US", "voiceName": "en-US-Wavenet-D",
+                 "pitch": 2.0, "speed": 1.2, "volume": 0.8}
+              ]
+            }
+            """.trimIndent(),
+        )
+        val loaded = ConfigService.loadUserSettings()
+        assertEquals("first", loaded.activeProfileId)
+        assertEquals("First", loaded.activeProfile.name)
+    }
+
+    /** Empty or non-array `profiles` and blank profile ids/names fall back to defaults. */
+    @Test
+    fun `loadUserSettings rejects empty profiles or blank id or name`() {
+        listOf(
+            """{"profiles": []}""",
+            """{"profiles": {}}""",
+            """
+            {"profiles": [{"id": " ", "name": "Valid", "languageCode": "en-US", "voiceName": "v",
+                           "pitch": 0, "speed": 1, "volume": 1}]}
+            """.trimIndent(),
+            """
+            {"profiles": [{"id": "p1", "name": " ", "languageCode": "en-US", "voiceName": "v",
+                           "pitch": 0, "speed": 1, "volume": 1}]}
+            """.trimIndent(),
+        ).forEach { badJson ->
+            ConfigService.settingsFile.writeText(badJson)
+            assertDefaultSettings(ConfigService.loadUserSettings())
+        }
+    }
+
+    /** Out-of-range pitch, speed, and volume values are clamped on load. */
+    @Test
+    fun `loadUserSettings clamps out-of-range pitch speed and volume`() {
+        ConfigService.settingsFile.writeText(
+            """
+            {
+              "activeProfileId": "p1",
+              "profiles": [
+                {"id": "p1", "name": "Extreme", "languageCode": "en-US", "voiceName": "en-US-Wavenet-D",
+                 "pitch": 99.0, "speed": 0.01, "volume": 5.0},
+                {"id": "p2", "name": "Low", "languageCode": "en-US", "voiceName": "en-US-Wavenet-D",
+                 "pitch": -99.0, "speed": 20.0, "volume": -1.0}
+              ]
+            }
+            """.trimIndent(),
+        )
+        val loaded = ConfigService.loadUserSettings()
+        assertEquals(20.0, loaded.profiles[0].pitch)
+        assertEquals(0.25, loaded.profiles[0].speed)
+        assertEquals(2.0f, loaded.profiles[0].volume)
+        assertEquals(-20.0, loaded.profiles[1].pitch)
+        assertEquals(4.0, loaded.profiles[1].speed)
+        assertEquals(0.0f, loaded.profiles[1].volume)
     }
 
     // ------------------------------------------------------------------
@@ -410,13 +480,12 @@ class ConfigServiceTest {
     }
 
     // ------------------------------------------------------------------
-    // Subtitle settings
+    // Legacy migration & global settings
     // ------------------------------------------------------------------
 
     /** Subtitles are disabled by default when the settings file is missing. */
     @Test
     fun `loadUserSettings defaults subtitlesEnabled to false when file is missing`() {
-        // beforeTest already points settingsFile at a non-existent temp file
         assertEquals(false, ConfigService.loadUserSettings().subtitlesEnabled)
     }
 
@@ -427,6 +496,40 @@ class ConfigServiceTest {
         ConfigService.saveUserSettings()
 
         assertEquals(true, ConfigService.loadUserSettings().subtitlesEnabled)
+    }
+
+    /** A legacy flat JSON migrates all fields into a single Default profile while keeping globals. */
+    @Test
+    fun `legacy flat settings json migrates into Default profile`() {
+        ConfigService.settingsFile.writeText(
+            """
+            {
+              "languageCode": "id-ID",
+              "voiceName": "id-ID-Wavenet-D",
+              "pitch": 10.0,
+              "speed": 1.15,
+              "volume": 1.5,
+              "backend": "PIPER",
+              "backendVoices": {"PIPER": {"languageCode": "id-ID", "voiceName": "id_ID-news_tts-medium"}},
+              "googleApiKey": "legacy-key",
+              "subtitlesEnabled": true
+            }
+            """.trimIndent(),
+        )
+        val loaded = ConfigService.loadUserSettings()
+        assertEquals(1, loaded.profiles.size)
+        val migrated = loaded.activeProfile
+        assertEquals(migrated.id, loaded.activeProfileId)
+        assertEquals(ConfigService.DEFAULT_PROFILE_NAME, migrated.name)
+        assertEquals("id-ID", migrated.languageCode)
+        assertEquals("id-ID-Wavenet-D", migrated.voiceName)
+        assertEquals(10.0, migrated.pitch)
+        assertEquals(1.15, migrated.speed)
+        assertEquals(1.5f, migrated.volume)
+        assertEquals(TtsBackendId.PIPER, migrated.backend)
+        assertEquals(VoiceSelection("id-ID", "id_ID-news_tts-medium"), migrated.backendVoices["PIPER"])
+        assertEquals("legacy-key", loaded.googleApiKey)
+        assertTrue(loaded.subtitlesEnabled)
     }
 
     /** A settings JSON without any subtitle field deserializes with subtitles disabled. */
@@ -453,7 +556,7 @@ class ConfigServiceTest {
         )
         val loaded = ConfigService.loadUserSettings()
         assertEquals(true, loaded.subtitlesEnabled)
-        assertEquals("en-US-Wavenet-D", loaded.voiceName)
+        assertEquals("en-US-Wavenet-D", loaded.activeProfile.voiceName)
     }
 
     /** The new `subtitlesEnabled` flag wins over the legacy one when both are present. */
@@ -468,10 +571,6 @@ class ConfigServiceTest {
         assertEquals(false, ConfigService.loadUserSettings().subtitlesEnabled)
     }
 
-    // ------------------------------------------------------------------
-    // Backend selection settings
-    // ------------------------------------------------------------------
-
     /** Legacy settings JSON without backend fields defaults to Google Cloud and empty voice map. */
     @Test
     fun `settings json missing backend fields defaults to google`() {
@@ -479,23 +578,18 @@ class ConfigServiceTest {
             """{"languageCode":"id-ID","voiceName":"id-ID-Chirp3-HD-Kore","pitch":0.0,"speed":1.0,"volume":1.0}""",
         )
         val loaded = ConfigService.loadUserSettings()
-        assertEquals(TtsBackendId.GOOGLE, loaded.backend)
-        assertTrue(loaded.backendVoices.isEmpty())
+        assertEquals(TtsBackendId.GOOGLE, loaded.activeProfile.backend)
+        assertTrue(loaded.activeProfile.backendVoices.isEmpty())
         assertEquals("", loaded.googleApiKey)
     }
 
     /** Google Cloud API key round-trips through save and load. */
     @Test
     fun `googleApiKey round-trips through save and load`() {
-        val originalKey = ConfigService.userSettings.googleApiKey
-        try {
-            ConfigService.userSettings.googleApiKey = "test-api-key"
-            ConfigService.saveUserSettings()
+        ConfigService.userSettings.googleApiKey = "test-api-key"
+        ConfigService.saveUserSettings()
 
-            assertEquals("test-api-key", ConfigService.loadUserSettings().googleApiKey)
-        } finally {
-            ConfigService.userSettings.googleApiKey = originalKey
-        }
+        assertEquals("test-api-key", ConfigService.loadUserSettings().googleApiKey)
     }
 
     /** Saved settings file is restricted to owner read/write on POSIX filesystems. */
@@ -517,34 +611,131 @@ class ConfigServiceTest {
     fun `UserSettings toString redacts googleApiKey`() {
         val withKey =
             ConfigService.UserSettings(
-                languageCode = "en-US",
-                voiceName = "en-US-Wavenet-D",
-                pitch = 0.0,
-                speed = 1.0,
-                volume = 1.0f,
+                activeProfileId = "p1",
+                profiles = mutableListOf(profile()),
                 googleApiKey = "secret-key-value",
             )
         assertFalse(withKey.toString().contains("secret-key-value"))
         assertTrue(withKey.toString().contains("<redacted>"))
     }
 
-    /** Backend id and per-backend voice selections round-trip through save and load. */
-    @Test
-    fun `backend and backendVoices round-trip through save and load`() {
-        val originalBackend = ConfigService.userSettings.backend
-        val originalVoices = ConfigService.userSettings.backendVoices.toMutableMap()
-        try {
-            ConfigService.userSettings.backend = TtsBackendId.PIPER
-            ConfigService.userSettings.backendVoices["PIPER"] = VoiceSelection("id-ID", "id_ID-news_tts-medium")
-            ConfigService.saveUserSettings()
+    // ------------------------------------------------------------------
+    // Profile CRUD operations
+    // ------------------------------------------------------------------
 
-            val reloaded = ConfigService.loadUserSettings()
-            assertEquals(TtsBackendId.PIPER, reloaded.backend)
-            assertEquals(VoiceSelection("id-ID", "id_ID-news_tts-medium"), reloaded.backendVoices["PIPER"])
-        } finally {
-            ConfigService.userSettings.backend = originalBackend
-            ConfigService.userSettings.backendVoices.clear()
-            ConfigService.userSettings.backendVoices.putAll(originalVoices)
-        }
+    /** `createProfile` trims name, deep-copies `backendVoices`, activates by default, and persists. */
+    @Test
+    fun `createProfile deep copies backendVoices and activates by default`() {
+        val live = ConfigService.userSettings
+        val source =
+            profile(
+                id = "src",
+                name = "Source",
+                pitch = 10.0,
+                speed = 1.1,
+                volume = 1.5f,
+                backendVoices = mutableMapOf("GOOGLE" to VoiceSelection("id-ID", "id-ID-Wavenet-D")),
+            )
+        live.profiles.clear()
+        live.profiles.add(source)
+        live.activeProfileId = source.id
+
+        val created = ConfigService.createProfile("  Second  ")
+        assertEquals("Second", created.name)
+        assertEquals(created.id, live.activeProfileId)
+        assertEquals(10.0, created.pitch)
+        assertEquals(1.1, created.speed)
+        assertEquals(1.5f, created.volume)
+        assertEquals(source.backendVoices, created.backendVoices)
+
+        // Mutating created's backendVoices must not affect source.
+        created.backendVoices["GOOGLE"] = VoiceSelection("en-US", "en-US-Wavenet-D")
+        assertEquals(VoiceSelection("id-ID", "id-ID-Wavenet-D"), source.backendVoices["GOOGLE"])
+
+        // Reloading from disk preserves both profiles.
+        val reloaded = ConfigService.loadUserSettings()
+        assertEquals(2, reloaded.profiles.size)
+        assertEquals(created.id, reloaded.activeProfileId)
+    }
+
+    /** `createProfile` supports creating an inactive profile and rejects blank or duplicate names. */
+    @Test
+    fun `createProfile validates names and respects activate false`() {
+        val live = ConfigService.userSettings
+        val first = profile(id = "first", name = "Default")
+        live.profiles.clear()
+        live.profiles.add(first)
+        live.activeProfileId = first.id
+
+        val inactive = ConfigService.createProfile("Alt", activate = false)
+        assertEquals(first.id, live.activeProfileId)
+        assertEquals(inactive.id, live.profiles.last().id)
+
+        assertFailsWith<IllegalArgumentException> { ConfigService.createProfile("   ") }
+        assertFailsWith<IllegalArgumentException> { ConfigService.createProfile("default") }
+    }
+
+    /** `renameProfile` keeps id, trims name, allows same-profile case change, and rejects conflicts. */
+    @Test
+    fun `renameProfile validates and preserves id`() {
+        val live = ConfigService.userSettings
+        val first = profile(id = "first", name = "Default")
+        val second = profile(id = "second", name = "Streaming")
+        live.profiles.clear()
+        live.profiles.addAll(listOf(first, second))
+        live.activeProfileId = first.id
+
+        val renamed = ConfigService.renameProfile("first", "  default  ")
+        assertEquals("first", renamed.id)
+        assertEquals("default", renamed.name)
+
+        assertFailsWith<IllegalArgumentException> { ConfigService.renameProfile("missing", "New") }
+        assertFailsWith<IllegalArgumentException> { ConfigService.renameProfile("first", "   ") }
+        assertFailsWith<IllegalArgumentException> { ConfigService.renameProfile("first", "STREAMING") }
+        assertEquals("default", ConfigService.loadUserSettings().profiles.first().name)
+    }
+
+    /** `deleteProfile` enforces at least one remaining profile and updates active profile cleanly. */
+    @Test
+    fun `deleteProfile handles active inactive unknown and last remaining profile`() {
+        val live = ConfigService.userSettings
+        val first = profile(id = "p1", name = "One")
+        val second = profile(id = "p2", name = "Two")
+        val third = profile(id = "p3", name = "Three")
+        live.profiles.clear()
+        live.profiles.addAll(listOf(first, second, third))
+        live.activeProfileId = "p2"
+
+        // Deleting inactive keeps current active profile.
+        val afterInactive = ConfigService.deleteProfile("p3")
+        assertEquals("p2", afterInactive.id)
+        assertEquals(listOf("p1", "p2"), live.profiles.map { it.id })
+
+        // Deleting active switches to first remaining profile.
+        val afterActive = ConfigService.deleteProfile("p2")
+        assertEquals("p1", afterActive.id)
+        assertEquals("p1", live.activeProfileId)
+
+        // Unknown id and last remaining profile are rejected.
+        assertFailsWith<IllegalArgumentException> { ConfigService.deleteProfile("missing") }
+        assertFailsWith<IllegalArgumentException> { ConfigService.deleteProfile("p1") }
+    }
+
+    /** `setActiveProfile` switches active profile and rejects unknown ids. */
+    @Test
+    fun `setActiveProfile switches and rejects unknown id`() {
+        val live = ConfigService.userSettings
+        val first = profile(id = "p1", name = "One")
+        val second = profile(id = "p2", name = "Two")
+        live.profiles.clear()
+        live.profiles.addAll(listOf(first, second))
+        live.activeProfileId = "p1"
+
+        val active = ConfigService.setActiveProfile("p2")
+        assertEquals("p2", active.id)
+        assertEquals("p2", live.activeProfileId)
+        assertEquals("p2", ConfigService.loadUserSettings().activeProfileId)
+
+        assertFailsWith<IllegalArgumentException> { ConfigService.setActiveProfile("unknown") }
     }
 }

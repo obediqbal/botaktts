@@ -13,11 +13,10 @@ import kotlin.math.min
  * @param backend Speech synthesis backend strategy to delegate voice listing and synthesis to.
  */
 class TTSService(
-    private val backend: TtsBackend = createTtsBackend(ConfigService.userSettings.backend),
+    private val backend: TtsBackend = createTtsBackend(ConfigService.userSettings.activeProfile.backend),
 ) {
     companion object {
         private val LOGGER = LoggerFactory.getLogger(TTSService::class.java)
-        private val USER_SETTINGS = ConfigService.userSettings
         private val DEFAULT_SAMPLE_RATE = ConfigService.getInt("defaults.sampleRate")
 
         /**
@@ -124,30 +123,42 @@ class TTSService(
     var voiceName: String = ""
         private set
 
+    /** The currently active voice profile in [ConfigService.userSettings]. */
+    private val activeProfile: ConfigService.Profile
+        get() = ConfigService.userSettings.activeProfile
+
+    @Volatile
+    private var pitchValue: Double = activeProfile.pitch
+
+    @Volatile
+    private var speedValue: Double = activeProfile.speed
+
     /**
      * Voice pitch. Must be in the range `-20.0..20.0`. Assigning a new value persists the setting
-     * and logs the change.
+     * to the active profile and logs the change.
      */
-    var pitch: Double = USER_SETTINGS.pitch
+    var pitch: Double
+        get() = pitchValue
         set(value) {
             validatePitch(value)
-            field = value
-            USER_SETTINGS.pitch = value
+            pitchValue = value
+            activeProfile.pitch = value
             ConfigService.saveUserSettings()
-            LOGGER.info("Set pitch to $field")
+            LOGGER.info("Set pitch to $pitchValue")
         }
 
     /**
      * Speaking rate multiplier. Must be in the range `0.25..4.0` (`1.0` is normal speed).
-     * Assigning a new value persists the setting and logs the change.
+     * Assigning a new value persists the setting to the active profile and logs the change.
      */
-    var speed: Double = USER_SETTINGS.speed
+    var speed: Double
+        get() = speedValue
         set(value) {
             validateSpeed(value)
-            field = value
-            USER_SETTINGS.speed = value
+            speedValue = value
+            activeProfile.speed = value
             ConfigService.saveUserSettings()
-            LOGGER.info("Set speed to $speed")
+            LOGGER.info("Set speed to $speedValue")
         }
 
     /** The preferred sample rate (in hertz) sent to backends that support requesting one. */
@@ -178,14 +189,21 @@ class TTSService(
     }
 
     init {
-        val preferred =
-            USER_SETTINGS.backendVoices[backend.id.name]
-                ?: if (backend.id == TtsBackendId.GOOGLE) {
-                    VoiceSelection(USER_SETTINGS.languageCode, USER_SETTINGS.voiceName)
-                } else {
-                    null
-                }
-        reconcileSelection(getAllVoices(), preferred, onlyPersistIfChanged = true)
+        reconcileSelection(getAllVoices(), preferredSelectionFor(activeProfile), onlyPersistIfChanged = true)
+    }
+
+    /**
+     * Refreshes in-memory pitch, speed, and voice selection from the currently active profile
+     * using the cached voice list without refetching voices or writing unchanged values to disk.
+     *
+     * Persists only if the profile's preferred voice is unavailable and falls back to another
+     * voice in the cache.
+     */
+    fun syncFromActiveProfile() {
+        val profile = activeProfile
+        pitchValue = profile.pitch
+        speedValue = profile.speed
+        reconcileSelection(getAllVoices(), preferredSelectionFor(profile), onlyPersistIfChanged = true)
     }
 
     /**
@@ -203,7 +221,7 @@ class TTSService(
             if (languageCode.isNotBlank() && voiceName.isNotBlank()) {
                 VoiceSelection(languageCode, voiceName)
             } else {
-                USER_SETTINGS.backendVoices[backend.id.name]
+                preferredSelectionFor(activeProfile)
             }
         reconcileSelection(voices, current, onlyPersistIfChanged = true)
     }
@@ -295,23 +313,33 @@ class TTSService(
         applyAndPersistSelection(resolved, onlyPersistIfChanged = onlyPersistIfChanged)
     }
 
-    /** Stores [selection] in memory and persists it under the active backend id. */
+    /** Returns the preferred voice selection stored on [profile] for this service's backend. */
+    private fun preferredSelectionFor(profile: ConfigService.Profile): VoiceSelection? =
+        profile.backendVoices[backend.id.name]
+            ?: if (backend.id == profile.backend) {
+                VoiceSelection(profile.languageCode, profile.voiceName)
+            } else {
+                null
+            }
+
+    /** Stores [selection] in memory and persists it on the active profile under the active backend id. */
     private fun applyAndPersistSelection(
         selection: VoiceSelection,
         onlyPersistIfChanged: Boolean = false,
     ) {
+        val profile = activeProfile
         languageCode = selection.languageCode
         voiceName = selection.voiceName
-        val previous = USER_SETTINGS.backendVoices[backend.id.name]
-        val googleUnchanged =
-            backend.id != TtsBackendId.GOOGLE ||
-                (USER_SETTINGS.languageCode == selection.languageCode && USER_SETTINGS.voiceName == selection.voiceName)
-        val changed = previous != selection || !googleUnchanged
+        val previous = profile.backendVoices[backend.id.name]
+        val primaryUnchanged =
+            backend.id != profile.backend ||
+                (profile.languageCode == selection.languageCode && profile.voiceName == selection.voiceName)
+        val changed = previous != selection || !primaryUnchanged
         if (!onlyPersistIfChanged || changed) {
-            USER_SETTINGS.backendVoices[backend.id.name] = selection
-            if (backend.id == TtsBackendId.GOOGLE) {
-                USER_SETTINGS.languageCode = selection.languageCode
-                USER_SETTINGS.voiceName = selection.voiceName
+            profile.backendVoices[backend.id.name] = selection
+            if (backend.id == profile.backend) {
+                profile.languageCode = selection.languageCode
+                profile.voiceName = selection.voiceName
             }
             ConfigService.saveUserSettings()
         }

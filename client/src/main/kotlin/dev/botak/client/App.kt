@@ -27,8 +27,11 @@ import org.slf4j.LoggerFactory
 import java.awt.Desktop
 import java.io.IOException
 import java.net.URI
+import javax.swing.ButtonGroup
+import javax.swing.JMenu
 import javax.swing.JMenuItem
 import javax.swing.JPopupMenu
+import javax.swing.JRadioButtonMenuItem
 import javax.swing.SwingUtilities
 import kotlin.system.exitProcess
 
@@ -73,7 +76,15 @@ private class App : SubtitleControl {
             contextMenu = ::buildContextMenu,
             onClose = ::exit,
         )
-    private val settingsWindow = SettingsWindow(scope, ttsProvider, audioStreamService, this)
+    private val settingsWindow =
+        SettingsWindow(
+            scope = scope,
+            ttsProvider = ttsProvider,
+            audioStreamService = audioStreamService,
+            subtitles = this,
+            onSelectProfile = ::activateProfile,
+            onProfilesChanged = ::onProfilesChanged,
+        )
     private val updateWindow =
         UpdateWindow(
             onClose = ::closeUpdateWindow,
@@ -88,6 +99,9 @@ private class App : SubtitleControl {
             subtitlesEnabled = ConfigService.userSettings.subtitlesEnabled,
             onSubtitlesChanged = { enabled -> SwingUtilities.invokeLater { setEnabled(enabled) } },
             onExit = { SwingUtilities.invokeLater { exit() } },
+            profiles = ConfigService.userSettings.profiles,
+            activeProfileId = ConfigService.userSettings.activeProfileId,
+            onSelectProfile = { id -> SwingUtilities.invokeLater { activateProfile(id) } },
         )
 
     private var updateJob: Job? = null
@@ -164,12 +178,39 @@ private class App : SubtitleControl {
     }
 
     /**
+     * Activates the voice profile identified by [profileId], updating playback volume, the tray
+     * submenu, and the settings window (which also syncs the shared [TtsProvider]).
+     */
+    private fun activateProfile(profileId: String) {
+        val profile = ConfigService.setActiveProfile(profileId)
+        audioStreamService.volumeFactor = profile.volume
+        tray.updateProfiles(ConfigService.userSettings.profiles, profile.id)
+        settingsWindow.refreshForActiveProfile(profile)
+    }
+
+    /** Refreshes the tray Profile submenu after profiles are created, renamed, or deleted. */
+    private fun onProfilesChanged() {
+        val settings = ConfigService.userSettings
+        tray.updateProfiles(settings.profiles, settings.activeProfileId)
+    }
+
+    /**
      * Builds the menu shown when the input window is right-clicked. It reaches the same windows as
      * the tray menu, so the app stays usable on systems without a system tray.
      */
     private fun buildContextMenu(): JPopupMenu {
         val menu = JPopupMenu()
         menu.add(JMenuItem("Settings").apply { addActionListener { settingsWindow.show() } })
+        val profileMenu = JMenu("Profile")
+        val profileGroup = ButtonGroup()
+        val settings = ConfigService.userSettings
+        settings.profiles.forEach { profile ->
+            val item = JRadioButtonMenuItem(profile.name, profile.id == settings.activeProfileId)
+            item.addActionListener { activateProfile(profile.id) }
+            profileGroup.add(item)
+            profileMenu.add(item)
+        }
+        menu.add(profileMenu)
         menu.add(JMenuItem("Check for updates…").apply { addActionListener { checkForUpdates() } })
         menu.addSeparator()
         menu.add(JMenuItem("Exit").apply { addActionListener { exit() } })
