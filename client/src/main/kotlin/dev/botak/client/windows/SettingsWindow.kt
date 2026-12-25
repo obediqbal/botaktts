@@ -19,11 +19,11 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.runInterruptible
 import kotlinx.coroutines.withContext
 import org.slf4j.LoggerFactory
+import java.awt.BasicStroke
 import java.awt.BorderLayout
 import java.awt.Component
 import java.awt.Dimension
 import java.awt.FlowLayout
-import java.awt.Font
 import java.awt.Graphics
 import java.awt.Graphics2D
 import java.awt.GridBagConstraints
@@ -33,6 +33,8 @@ import java.awt.Rectangle
 import java.awt.RenderingHints
 import java.awt.Toolkit
 import java.awt.datatransfer.StringSelection
+import java.awt.geom.Ellipse2D
+import java.awt.geom.RoundRectangle2D
 import java.util.Locale
 import javax.swing.BorderFactory
 import javax.swing.Box
@@ -651,10 +653,10 @@ class SettingsWindow(
         }
 
     /**
-     * Pairs [control] with a small `?` help icon that shows [tooltip] on hover.
+     * Pairs [control] with a small `i` info icon that shows [tooltip] on hover.
      *
-     * @param control Label or checkbox that the help icon describes.
-     * @param tooltip Short help text shown when hovering over the `?` icon.
+     * @param control Label or checkbox that the info icon describes.
+     * @param tooltip Short help text shown when hovering over the `i` icon.
      * @return Row panel aligned to the leading edge with no extra outer padding.
      */
     private fun labelWithHelp(
@@ -667,9 +669,9 @@ class SettingsWindow(
             add(control)
             add(Box.createHorizontalStrut(6))
             add(
-                JLabel(HelpIcon).apply {
+                JLabel(InfoIcon).apply {
                     toolTipText = tooltip
-                    accessibleContext.accessibleName = "Help"
+                    accessibleContext.accessibleName = "Info"
                     accessibleContext.accessibleDescription = tooltip
                     verticalAlignment = SwingConstants.CENTER
                 },
@@ -1470,8 +1472,8 @@ class SettingsWindow(
     /** Formats a byte count as a compact MB string for download labels. */
     private fun formatSize(bytes: Long): String = "%.1f MB".format(Locale.ROOT, bytes / (1024.0 * 1024.0))
 
-    /** Minimal 14x14 circular `?` glyph painted in [Theme.muted] for inline help tooltips. */
-    private object HelpIcon : Icon {
+    /** Minimal 14x14 vector info (`i`) icon painted symmetrically in [Theme.muted]. */
+    private object InfoIcon : Icon {
         private const val SIZE = 14
 
         override fun getIconWidth(): Int = SIZE
@@ -1487,15 +1489,19 @@ class SettingsWindow(
             val g2 = g.create() as Graphics2D
             try {
                 g2.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON)
-                g2.setRenderingHint(RenderingHints.KEY_TEXT_ANTIALIASING, RenderingHints.VALUE_TEXT_ANTIALIAS_ON)
+                g2.setRenderingHint(RenderingHints.KEY_STROKE_CONTROL, RenderingHints.VALUE_STROKE_PURE)
                 g2.color = Theme.muted
-                g2.drawOval(x, y, SIZE - 1, SIZE - 1)
-                g2.font = (c?.font ?: g2.font).deriveFont(Font.BOLD, 10f)
-                val fm = g2.fontMetrics
-                val text = "?"
-                val tx = x + (SIZE - fm.stringWidth(text)) / 2
-                val ty = y + (SIZE - fm.height) / 2 + fm.ascent
-                g2.drawString(text, tx, ty)
+                val stroke = 1.2
+                val pad = stroke / 2.0
+                val diameter = SIZE - stroke
+                g2.stroke = BasicStroke(stroke.toFloat())
+                g2.draw(Ellipse2D.Double(x + pad, y + pad, diameter, diameter))
+
+                val centerX = x + SIZE / 2.0
+                val dotSize = 1.6
+                g2.fill(Ellipse2D.Double(centerX - dotSize / 2.0, y + 3.3, dotSize, dotSize))
+                val stemWidth = 1.3
+                g2.fill(RoundRectangle2D.Double(centerX - stemWidth / 2.0, y + 6.2, stemWidth, 4.5, 0.8, 0.8))
             } finally {
                 g2.dispose()
             }
