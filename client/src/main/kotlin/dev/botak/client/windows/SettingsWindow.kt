@@ -1046,6 +1046,7 @@ class SettingsWindow(
                         selectVoiceKey = null,
                         languageCode = null,
                         expectedProfileId = initiatingProfileId,
+                        reconcileActiveIfMissing = true,
                     )
                     setPiperHint("Deleted ${selected.key}.", Theme.muted)
                 } catch (e: CancellationException) {
@@ -1064,17 +1065,23 @@ class SettingsWindow(
      *
      * Auto-selects [selectVoiceKey] only if [expectedProfileId] is still active when selection
      * runs (after [TTSService.refreshVoices] finishes), so a profile switch during download or
-     * voice refresh cannot overwrite the newly active profile's voice.
+     * voice refresh cannot overwrite the newly active profile's voice. When
+     * [reconcileActiveIfMissing] is `true`, a newly active Piper profile whose saved model was
+     * just deleted is reconciled onto an installed voice.
      */
     private suspend fun reloadActivePiperService(
         selectVoiceKey: String?,
         languageCode: String?,
         expectedProfileId: String? = null,
+        reconcileActiveIfMissing: Boolean = false,
     ) {
         val service = ttsService ?: ttsProvider.get()
         if (service.backendId != TtsBackendId.PIPER) return
         withContext(Dispatchers.IO) {
-            service.refreshVoices(expectedProfileId = expectedProfileId)
+            service.refreshVoices(
+                expectedProfileId = expectedProfileId,
+                reconcileActiveIfMissing = reconcileActiveIfMissing,
+            )
             if (selectVoiceKey != null && languageCode != null) {
                 service.selectVoice(languageCode, selectVoiceKey, expectedProfileId = expectedProfileId)
             }
@@ -1082,7 +1089,7 @@ class SettingsWindow(
         val activeProfile = ConfigService.userSettings.activeProfile
         if (loadJob?.isActive != true &&
             service.backendId == activeProfile.backend &&
-            (expectedProfileId == null || activeProfile.id == expectedProfileId)
+            (expectedProfileId == null || reconcileActiveIfMissing || activeProfile.id == expectedProfileId)
         ) {
             applyLoadedService(service)
         }

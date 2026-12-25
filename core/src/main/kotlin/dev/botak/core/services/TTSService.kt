@@ -221,13 +221,20 @@ class TTSService(
      * voice if it still exists or falling back to the first available voice.
      *
      * When [expectedProfileId] is supplied and no longer matches the active profile, the cached
-     * voice list is still refreshed but reconciliation and persistence are skipped so a stale
-     * service's in-memory voice cannot overwrite the newly active profile.
+     * voice list is still refreshed, and the stale service's in-memory voice is never written to
+     * the newly active profile. When [reconcileActiveIfMissing] is `true` (for example after
+     * deleting a local model), the newly active profile is reconciled using its own saved voice
+     * only if that voice is no longer present in the refreshed list.
      *
      * @param expectedProfileId Optional profile id guard; when non-null and no longer active,
-     *   skips persisting any selection changes.
+     *   skips applying the stale service's in-memory voice to the new profile.
+     * @param reconcileActiveIfMissing When `true`, also reconciles the currently active profile
+     *   if its own saved voice for this backend is missing from the refreshed voice list.
      */
-    fun refreshVoices(expectedProfileId: String? = null) {
+    fun refreshVoices(
+        expectedProfileId: String? = null,
+        reconcileActiveIfMissing: Boolean = false,
+    ) {
         val target =
             ConfigService.withSettingsLock { settings ->
                 if (expectedProfileId != null && settings.activeProfileId != expectedProfileId) {
@@ -248,8 +255,34 @@ class TTSService(
                 LOGGER.debug("Fetching all voices from ${backend.id}...")
                 backend.listVoices().also { allVoicesCache = it }
             }
-        if (target == null) return
-        reconcileSelection(voices, target.first, target.second, onlyPersistIfChanged = true)
+        if (target != null) {
+            reconcileSelection(voices, target.first, target.second, onlyPersistIfChanged = true)
+            if (reconcileActiveIfMissing) {
+                val activeIdNow = ConfigService.withSettingsLock { it.activeProfileId }
+                if (activeIdNow != target.first.id) {
+                    reconcileActiveProfileIfVoiceMissing(voices)
+                }
+            }
+            return
+        }
+        if (reconcileActiveIfMissing) {
+            reconcileActiveProfileIfVoiceMissing(voices)
+        }
+    }
+
+    /**
+     * Reconciles the currently active profile using its own saved selection if that voice is
+     * missing from [voices] and the profile uses this service's backend.
+     */
+    private fun reconcileActiveProfileIfVoiceMissing(voices: List<Voice>) {
+        val (active, preferred) =
+            ConfigService.withSettingsLock { settings ->
+                val current = settings.activeProfile
+                current to preferredSelectionFor(current)
+            }
+        if (active.backend != backend.id) return
+        if (preferred != null && resolveInitialVoice(voices, preferred) == preferred) return
+        reconcileSelection(voices, active, preferred, onlyPersistIfChanged = true)
     }
 
     /**

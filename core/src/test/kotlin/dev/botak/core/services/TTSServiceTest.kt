@@ -777,4 +777,153 @@ class TTSServiceTest {
             tempFile.delete()
         }
     }
+
+    @Test
+    fun `refreshVoices with reconcileActiveIfMissing reconciles newly active profile when its voice was deleted`() {
+        val originalSettingsFile = ConfigService.settingsFile
+        val originalProfiles =
+            ConfigService.withSettingsLock { settings ->
+                settings.profiles.map { it.copy(backendVoices = it.backendVoices.toMutableMap()) }
+            }
+        val originalActiveId = ConfigService.userSettings.activeProfileId
+        val tempFile = kotlin.io.path.createTempFile("tts-service-delete-missing", ".json").toFile()
+        tempFile.delete()
+        ConfigService.settingsFile = tempFile
+        val profileA =
+            ConfigService.Profile(
+                id = "a",
+                name = "A",
+                backend = TtsBackendId.PIPER,
+                languageCode = "id-ID",
+                voiceName = "id_ID-a",
+                backendVoices = mutableMapOf("PIPER" to VoiceSelection("id-ID", "id_ID-a")),
+            )
+        val profileB =
+            ConfigService.Profile(
+                id = "b",
+                name = "B",
+                backend = TtsBackendId.PIPER,
+                languageCode = "en-US",
+                voiceName = "en_US-deleted",
+                backendVoices = mutableMapOf("PIPER" to VoiceSelection("en-US", "en_US-deleted")),
+            )
+        ConfigService.withSettingsLock { settings ->
+            settings.profiles.clear()
+            settings.profiles.addAll(listOf(profileA, profileB))
+            settings.activeProfileId = profileA.id
+        }
+        try {
+            var voices =
+                listOf(
+                    voice("id_ID-a", listOf("id-ID")),
+                    voice("en_US-deleted", listOf("en-US")),
+                )
+            val fakeBackend =
+                object : TtsBackend {
+                    override val id: TtsBackendId = TtsBackendId.PIPER
+
+                    override fun voiceCapabilities(voiceName: String): VoiceCapabilities =
+                        VoiceCapabilities(supportsSpeed = true, supportsPitch = false)
+
+                    override fun listVoices(): List<Voice> = voices
+
+                    override fun synthesize(request: SynthesisRequest): SynthesizedAudio = SynthesizedAudio(ByteArray(0), 22050)
+                }
+
+            val service = TTSService(fakeBackend)
+            // Switch to profile B while deleting B's model from disk.
+            ConfigService.withSettingsLock { it.activeProfileId = profileB.id }
+            voices = listOf(voice("id_ID-a", listOf("id-ID")))
+
+            service.refreshVoices(expectedProfileId = profileA.id, reconcileActiveIfMissing = true)
+
+            assertEquals("id-ID", profileB.languageCode)
+            assertEquals("id_ID-a", profileB.voiceName)
+            assertEquals(VoiceSelection("id-ID", "id_ID-a"), profileB.backendVoices["PIPER"])
+            assertEquals("id_ID-a", service.voiceName)
+            assertTrue(tempFile.exists())
+        } finally {
+            ConfigService.withSettingsLock { settings ->
+                settings.profiles.clear()
+                settings.profiles.addAll(originalProfiles)
+                settings.activeProfileId = originalActiveId
+            }
+            ConfigService.settingsFile = originalSettingsFile
+            tempFile.delete()
+        }
+    }
+
+    @Test
+    fun `refreshVoices with reconcileActiveIfMissing preserves newly active profile when unrelated model was deleted`() {
+        val originalSettingsFile = ConfigService.settingsFile
+        val originalProfiles =
+            ConfigService.withSettingsLock { settings ->
+                settings.profiles.map { it.copy(backendVoices = it.backendVoices.toMutableMap()) }
+            }
+        val originalActiveId = ConfigService.userSettings.activeProfileId
+        val tempFile = kotlin.io.path.createTempFile("tts-service-delete-unrelated", ".json").toFile()
+        tempFile.delete()
+        ConfigService.settingsFile = tempFile
+        val profileA =
+            ConfigService.Profile(
+                id = "a",
+                name = "A",
+                backend = TtsBackendId.PIPER,
+                languageCode = "id-ID",
+                voiceName = "id_ID-a",
+                backendVoices = mutableMapOf("PIPER" to VoiceSelection("id-ID", "id_ID-a")),
+            )
+        val profileB =
+            ConfigService.Profile(
+                id = "b",
+                name = "B",
+                backend = TtsBackendId.PIPER,
+                languageCode = "en-US",
+                voiceName = "en_US-keep",
+                backendVoices = mutableMapOf("PIPER" to VoiceSelection("en-US", "en_US-keep")),
+            )
+        ConfigService.withSettingsLock { settings ->
+            settings.profiles.clear()
+            settings.profiles.addAll(listOf(profileA, profileB))
+            settings.activeProfileId = profileA.id
+        }
+        try {
+            var voices =
+                listOf(
+                    voice("id_ID-a", listOf("id-ID")),
+                    voice("en_US-keep", listOf("en-US")),
+                )
+            val fakeBackend =
+                object : TtsBackend {
+                    override val id: TtsBackendId = TtsBackendId.PIPER
+
+                    override fun voiceCapabilities(voiceName: String): VoiceCapabilities =
+                        VoiceCapabilities(supportsSpeed = true, supportsPitch = false)
+
+                    override fun listVoices(): List<Voice> = voices
+
+                    override fun synthesize(request: SynthesisRequest): SynthesizedAudio = SynthesizedAudio(ByteArray(0), 22050)
+                }
+
+            val service = TTSService(fakeBackend)
+            // Switch to profile B while deleting A's unrelated model.
+            ConfigService.withSettingsLock { it.activeProfileId = profileB.id }
+            voices = listOf(voice("en_US-keep", listOf("en-US")))
+
+            service.refreshVoices(expectedProfileId = profileA.id, reconcileActiveIfMissing = true)
+
+            assertEquals("id_ID-a", profileA.voiceName)
+            assertEquals("en_US-keep", profileB.voiceName)
+            assertEquals(VoiceSelection("en-US", "en_US-keep"), profileB.backendVoices["PIPER"])
+            assertFalse(tempFile.exists())
+        } finally {
+            ConfigService.withSettingsLock { settings ->
+                settings.profiles.clear()
+                settings.profiles.addAll(originalProfiles)
+                settings.activeProfileId = originalActiveId
+            }
+            ConfigService.settingsFile = originalSettingsFile
+            tempFile.delete()
+        }
+    }
 }
