@@ -23,16 +23,23 @@ import java.awt.BorderLayout
 import java.awt.Component
 import java.awt.Dimension
 import java.awt.FlowLayout
+import java.awt.Font
+import java.awt.Graphics
+import java.awt.Graphics2D
 import java.awt.GridBagConstraints
 import java.awt.GridBagLayout
 import java.awt.Insets
 import java.awt.Rectangle
+import java.awt.RenderingHints
 import java.awt.Toolkit
 import java.awt.datatransfer.StringSelection
 import java.util.Locale
 import javax.swing.BorderFactory
+import javax.swing.Box
+import javax.swing.BoxLayout
 import javax.swing.DefaultComboBoxModel
 import javax.swing.DefaultListCellRenderer
+import javax.swing.Icon
 import javax.swing.JButton
 import javax.swing.JCheckBox
 import javax.swing.JComboBox
@@ -51,6 +58,8 @@ import javax.swing.JTextArea
 import javax.swing.JTextField
 import javax.swing.JToggleButton
 import javax.swing.Scrollable
+import javax.swing.SwingConstants
+import javax.swing.ToolTipManager
 import javax.swing.WindowConstants
 
 private val LOGGER = LoggerFactory.getLogger("dev.botak.client.windows.SettingsWindow")
@@ -230,8 +239,7 @@ class SettingsWindow(
     private val previewButton = JButton("Play preview")
     private val statusLabel = JLabel(" ")
     private val speakerPlaybackCheckBox = JCheckBox("Also play through speakers")
-    private val speakerPlaybackHintLabel = JLabel(" ")
-    private val subtitlesCheckBox = JCheckBox("Show subtitles in OBS (browser source)")
+    private val subtitlesCheckBox = JCheckBox("Show subtitles in OBS")
     private val subtitleUrlField = JTextField()
     private val copyUrlButton = JButton("Copy")
     private val subtitleHintLabel = JLabel(" ")
@@ -251,6 +259,7 @@ class SettingsWindow(
         frame.defaultCloseOperation = WindowConstants.HIDE_ON_CLOSE
         frame.iconImages = listOf(SpeakerIcon.image(16), SpeakerIcon.image(32), SpeakerIcon.image(64))
         frame.isResizable = false
+        ToolTipManager.sharedInstance().initialDelay = 200
         buildContent()
         wireControls()
         showInitialValues()
@@ -280,6 +289,7 @@ class SettingsWindow(
         } finally {
             populating = false
         }
+        googleHintLabel.isVisible = false
         updateBackendPanels(activeBackend)
         if (ttsService == null && loadJob?.isActive != true) {
             loadVoices()
@@ -359,19 +369,17 @@ class SettingsWindow(
         subtitleUrlField.text = subtitles.url
         copyUrlButton.text = "Copy"
         val error = subtitles.error
-        when {
-            error != null -> {
-                subtitleHintLabel.text = error
-                subtitleHintLabel.foreground = Theme.error
-            }
-            subtitles.enabled -> {
-                subtitleHintLabel.text = "Add a Browser source in OBS and paste this address."
-                subtitleHintLabel.foreground = Theme.muted
-            }
-            else -> {
-                subtitleHintLabel.text = "Off. Spoken text is not shared with OBS."
-                subtitleHintLabel.foreground = Theme.muted
-            }
+        val wasVisible = subtitleHintLabel.isVisible
+        if (error != null) {
+            subtitleHintLabel.text = error
+            subtitleHintLabel.foreground = Theme.error
+            subtitleHintLabel.isVisible = true
+        } else {
+            subtitleHintLabel.text = " "
+            subtitleHintLabel.isVisible = false
+        }
+        if (wasVisible != subtitleHintLabel.isVisible && frame.isDisplayable) {
+            resizeFrame()
         }
     }
 
@@ -463,19 +471,23 @@ class SettingsWindow(
         add(JSeparator(), 12)
         add(heading("Playback"), 12)
         add(speakerPlaybackCheckBox, 8)
-        speakerPlaybackHintLabel.font = speakerPlaybackHintLabel.font.deriveFont(12f)
-        speakerPlaybackHintLabel.foreground = Theme.muted
-        add(speakerPlaybackHintLabel, 6)
 
         add(JSeparator(), 12)
         add(heading("OBS subtitles"), 12)
-        add(subtitlesCheckBox, 8)
+        add(
+            labelWithHelp(
+                subtitlesCheckBox,
+                "Add a Browser source in OBS and paste this URL.",
+            ),
+            8,
+        )
         subtitleUrlField.isEditable = false
         val urlRow = JPanel(BorderLayout(8, 0))
         urlRow.add(subtitleUrlField, BorderLayout.CENTER)
         urlRow.add(copyUrlButton, BorderLayout.EAST)
         add(urlRow, 6)
         subtitleHintLabel.font = subtitleHintLabel.font.deriveFont(12f)
+        subtitleHintLabel.isVisible = false
         add(subtitleHintLabel, 6)
 
         addVerticalFiller(generalPanel)
@@ -557,7 +569,13 @@ class SettingsWindow(
             googlePanel.add(component, c)
         }
 
-        addRow(JLabel("API key"), 0)
+        addRow(
+            labelWithHelp(
+                JLabel("API key"),
+                "Saved locally in settings.json. Restrict this key to Cloud Text-to-Speech API.",
+            ),
+            0,
+        )
 
         val actions = JPanel(FlowLayout(FlowLayout.TRAILING, 6, 0))
         actions.add(googleShowKeyToggle)
@@ -569,8 +587,8 @@ class SettingsWindow(
         addRow(keyRow, 4)
 
         googleHintLabel.font = googleHintLabel.font.deriveFont(12f)
-        googleHintLabel.foreground = Theme.muted
-        refreshGoogleHint()
+        googleHintLabel.foreground = Theme.error
+        googleHintLabel.isVisible = false
         addRow(googleHintLabel, 4)
     }
 
@@ -619,7 +637,7 @@ class SettingsWindow(
 
         piperHintLabel.font = piperHintLabel.font.deriveFont(12f)
         piperHintLabel.foreground = Theme.muted
-        piperHintLabel.text = "Click Refresh to load voice models."
+        piperHintLabel.text = "No models loaded. Click Refresh."
         addRow(piperHintLabel, 4)
 
         refreshPiperRuntimeStatus()
@@ -630,6 +648,33 @@ class SettingsWindow(
     private fun heading(text: String): JLabel =
         JLabel(text).apply {
             putClientProperty(FlatClientProperties.STYLE_CLASS, "h3")
+        }
+
+    /**
+     * Pairs [control] with a small `?` help icon that shows [tooltip] on hover.
+     *
+     * @param control Label or checkbox that the help icon describes.
+     * @param tooltip Short help text shown when hovering over the `?` icon.
+     * @return Row panel aligned to the leading edge with no extra outer padding.
+     */
+    private fun labelWithHelp(
+        control: JComponent,
+        tooltip: String,
+    ): JPanel =
+        JPanel().apply {
+            layout = BoxLayout(this, BoxLayout.X_AXIS)
+            isOpaque = false
+            add(control)
+            add(Box.createHorizontalStrut(6))
+            add(
+                JLabel(HelpIcon).apply {
+                    toolTipText = tooltip
+                    accessibleContext.accessibleName = "Help"
+                    accessibleContext.accessibleDescription = tooltip
+                    verticalAlignment = SwingConstants.CENTER
+                },
+            )
+            add(Box.createHorizontalGlue())
         }
 
     /** Wraps [component] in a row that aligns it to the trailing edge. */
@@ -703,10 +748,8 @@ class SettingsWindow(
         previewButton.addActionListener { playPreview() }
         speakerPlaybackCheckBox.addActionListener {
             if (!populating) {
-                val enabled = speakerPlaybackCheckBox.isSelected
-                ConfigService.userSettings.speakerPlaybackEnabled = enabled
+                ConfigService.userSettings.speakerPlaybackEnabled = speakerPlaybackCheckBox.isSelected
                 ConfigService.saveUserSettings()
-                refreshSpeakerPlaybackHint(enabled)
             }
         }
         subtitlesCheckBox.addActionListener {
@@ -739,11 +782,10 @@ class SettingsWindow(
         } finally {
             populating = false
         }
-        refreshSpeakerPlaybackHint(settings.speakerPlaybackEnabled)
         setVoiceControlsEnabled(false, capabilities = VoiceCapabilities())
     }
 
-    /** Updates the speaker playback checkbox and hint text from persisted user settings. */
+    /** Updates the speaker playback checkbox from persisted user settings. */
     private fun refreshSpeakerPlayback() {
         val enabled = ConfigService.userSettings.speakerPlaybackEnabled
         populating = true
@@ -752,18 +794,6 @@ class SettingsWindow(
         } finally {
             populating = false
         }
-        refreshSpeakerPlaybackHint(enabled)
-    }
-
-    /** Updates the speaker playback hint label to reflect whether dual playback is [enabled]. */
-    private fun refreshSpeakerPlaybackHint(enabled: Boolean) {
-        speakerPlaybackHintLabel.foreground = Theme.muted
-        speakerPlaybackHintLabel.text =
-            if (enabled) {
-                "Hear spoken text on your default speakers while it plays to the virtual mic."
-            } else {
-                "Off. Spoken text plays only to the virtual mic."
-            }
     }
 
     /** Rebuilds the profile selector model and Delete button state without firing listeners. */
@@ -842,7 +872,6 @@ class SettingsWindow(
      * @param backendId The currently active TTS backend.
      */
     private fun updateBackendPanels(backendId: TtsBackendId) {
-        refreshGoogleHint()
         refreshPiperRuntimeStatus()
         if (backendId == TtsBackendId.PIPER) {
             refreshInstalledPiperKeysAsync()
@@ -850,20 +879,9 @@ class SettingsWindow(
         resizeFrame()
     }
 
-    /** Updates the hint text inside the Google Cloud panel based on whether a key is saved. */
-    private fun refreshGoogleHint() {
-        val hasKey = ConfigService.userSettings.googleApiKey.isNotBlank()
-        googleHintLabel.foreground = Theme.muted
-        googleHintLabel.text =
-            if (hasKey) {
-                "Stored locally in settings.json. Restrict key to Cloud Text-to-Speech API."
-            } else {
-                "Enter a Google Cloud API key restricted to Cloud Text-to-Speech API."
-            }
-    }
-
     /**
-     * Persists the trimmed Google Cloud API key and updates [googleHintLabel].
+     * Persists the trimmed Google Cloud API key and shows inline feedback only when the key is
+     * cleared.
      *
      * Only clears active voice controls or reconnects the Google backend when the active profile
      * uses [TtsBackendId.GOOGLE], so saving or clearing a key never switches a Piper profile.
@@ -876,7 +894,14 @@ class SettingsWindow(
         val isGoogleActive = ConfigService.userSettings.activeProfile.backend == TtsBackendId.GOOGLE
         if (apiKey.isEmpty()) {
             googleHintLabel.foreground = Theme.error
-            googleHintLabel.text = "API key cleared. Paste a key to load voices."
+            googleHintLabel.text =
+                if (isGoogleActive) {
+                    "API key cleared. Paste a key to load voices."
+                } else {
+                    "API key cleared."
+                }
+            googleHintLabel.isVisible = true
+            resizeFrame()
             if (isGoogleActive) {
                 loadJob?.cancel()
                 ttsProvider.invalidate()
@@ -886,7 +911,10 @@ class SettingsWindow(
             }
             return
         }
-        refreshGoogleHint()
+        if (googleHintLabel.isVisible) {
+            googleHintLabel.isVisible = false
+            resizeFrame()
+        }
         if (isGoogleActive) {
             switchBackend(TtsBackendId.GOOGLE)
         }
@@ -1028,7 +1056,7 @@ class SettingsWindow(
     /** Refreshes the runtime status label and button text from local disk. */
     private fun refreshPiperRuntimeStatus() {
         val installed = piperManager.isRuntimeInstalled()
-        piperRuntimeLabel.text = if (installed) "Runtime: Installed (piper1-gpl)" else "Runtime: Not installed (needs Python 3)"
+        piperRuntimeLabel.text = if (installed) "Runtime installed" else "Runtime missing. Requires Python 3."
         piperRuntimeLabel.foreground = if (installed) Theme.muted else Theme.error
         piperRuntimeButton.text = if (installed) "Update runtime" else "Install runtime"
     }
@@ -1079,7 +1107,7 @@ class SettingsWindow(
                         }
                     setItems(piperLanguageFilterBox, languages, preferredFilter)
                     applyPiperCatalogFilter()
-                    setPiperHint("Select a voice model to download.", Theme.muted)
+                    clearPiperHint()
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Exception) {
@@ -1272,6 +1300,8 @@ class SettingsWindow(
         }
         piperHintLabel.foreground = Theme.muted
         piperHintLabel.text = prefix
+        piperHintLabel.toolTipText = prefix
+        piperHintLabel.isVisible = true
     }
 
     /** Enables or disables Piper download controls and toggles progress bar visibility. */
@@ -1300,7 +1330,7 @@ class SettingsWindow(
         resizeFrame()
     }
 
-    /** Updates the status hint inside the Piper downloads panel. */
+    /** Updates the status hint inside the Piper downloads panel and ensures it is visible. */
     private fun setPiperHint(
         text: String,
         color: java.awt.Color,
@@ -1308,6 +1338,14 @@ class SettingsWindow(
         piperHintLabel.foreground = color
         piperHintLabel.text = text
         piperHintLabel.toolTipText = text
+        piperHintLabel.isVisible = true
+    }
+
+    /** Hides the Piper downloads status line when there is no active message to report. */
+    private fun clearPiperHint() {
+        piperHintLabel.text = " "
+        piperHintLabel.toolTipText = null
+        piperHintLabel.isVisible = false
     }
 
     /**
@@ -1431,6 +1469,38 @@ class SettingsWindow(
 
     /** Formats a byte count as a compact MB string for download labels. */
     private fun formatSize(bytes: Long): String = "%.1f MB".format(Locale.ROOT, bytes / (1024.0 * 1024.0))
+
+    /** Minimal 14x14 circular `?` glyph painted in [Theme.muted] for inline help tooltips. */
+    private object HelpIcon : Icon {
+        private const val SIZE = 14
+
+        override fun getIconWidth(): Int = SIZE
+
+        override fun getIconHeight(): Int = SIZE
+
+        override fun paintIcon(
+            c: Component?,
+            g: Graphics,
+            x: Int,
+            y: Int,
+        ) {
+            val g2 = g.create() as Graphics2D
+            try {
+                g2.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON)
+                g2.setRenderingHint(RenderingHints.KEY_TEXT_ANTIALIASING, RenderingHints.VALUE_TEXT_ANTIALIAS_ON)
+                g2.color = Theme.muted
+                g2.drawOval(x, y, SIZE - 1, SIZE - 1)
+                g2.font = (c?.font ?: g2.font).deriveFont(Font.BOLD, 10f)
+                val fm = g2.fontMetrics
+                val text = "?"
+                val tx = x + (SIZE - fm.stringWidth(text)) / 2
+                val ty = y + (SIZE - fm.height) / 2 + fm.ascent
+                g2.drawString(text, tx, ty)
+            } finally {
+                g2.dispose()
+            }
+        }
+    }
 
     /**
      * Vertical [GridBagLayout] panel that tracks the scroll viewport width so horizontal scrolling
