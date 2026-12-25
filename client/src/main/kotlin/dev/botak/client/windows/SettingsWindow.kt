@@ -39,6 +39,7 @@ import javax.swing.JComponent
 import javax.swing.JFrame
 import javax.swing.JLabel
 import javax.swing.JList
+import javax.swing.JOptionPane
 import javax.swing.JPanel
 import javax.swing.JPasswordField
 import javax.swing.JProgressBar
@@ -115,6 +116,10 @@ interface SubtitleControl {
  * @param audioStreamService Service used to play preview audio and adjust volume.
  * @param subtitles Control over the OBS subtitle page.
  * @param piperManager Manages local Piper runtime and voice model downloads.
+ * @param onSelectProfile Called with the chosen profile id when the user switches profiles from the
+ *   profile selector.
+ * @param onProfilesChanged Called after profiles are created, renamed, or deleted so other menus
+ *   (e.g. the tray) can refresh.
  */
 class SettingsWindow(
     private val scope: CoroutineScope,
@@ -122,9 +127,15 @@ class SettingsWindow(
     private val audioStreamService: AudioStreamService,
     private val subtitles: SubtitleControl,
     private val piperManager: PiperManager = PiperManager(),
+    private val onSelectProfile: (String) -> Unit = {},
+    private val onProfilesChanged: () -> Unit = {},
 ) {
     private val frame = JFrame("Botak TTS Settings")
     private val contentPanel = JPanel(GridBagLayout())
+    private val profileBox = JComboBox<ConfigService.Profile>()
+    private val newProfileButton = JButton("New")
+    private val renameProfileButton = JButton("Rename")
+    private val deleteProfileButton = JButton("Delete")
     private val backendBox = JComboBox(TtsBackendId.entries.toTypedArray())
     private val languageBox = JComboBox<String>()
     private val voiceBox = JComboBox<String>()
@@ -204,22 +215,25 @@ class SettingsWindow(
         wireControls()
         showInitialValues()
         frame.contentPane = contentPanel
-        updateBackendPanels(ConfigService.userSettings.backend)
+        updateBackendPanels(ConfigService.userSettings.activeProfile.backend)
         frame.setLocationRelativeTo(null)
     }
 
     /**
      * Shows the window and brings it to the front. Loads the voice list if it is not loaded yet,
-     * refreshes the active backend panel, and refreshes the playback and subtitles sections.
+     * refreshes the active profile, backend panel, playback, and subtitles sections.
      */
     fun show() {
         refreshSpeakerPlayback()
         refreshSubtitles()
-        val activeBackend = ConfigService.userSettings.backend
+        val settings = ConfigService.userSettings
+        val activeProfile = settings.activeProfile
+        val activeBackend = activeProfile.backend
+        refreshProfileControls(activeProfile.id)
         populating = true
         try {
             backendBox.selectedItem = activeBackend
-            googleApiKeyField.text = ConfigService.userSettings.googleApiKey
+            googleApiKeyField.text = settings.googleApiKey
             googleShowKeyToggle.isSelected = false
             googleApiKeyField.echoChar = googleApiKeyEchoChar
             googleShowKeyToggle.text = "Show"
@@ -235,6 +249,63 @@ class SettingsWindow(
         }
         frame.isVisible = true
         frame.toFront()
+    }
+
+    /**
+     * Updates playback volume and settings controls for the newly active [profile] and
+     * synchronizes the shared [ttsProvider] off the event dispatch thread.
+     *
+     * Cancels any in-flight load job so rapid profile switches cannot race. When the window is
+     * visible and the profile uses Piper, also loads the Piper catalog if not yet fetched.
+     *
+     * @param profile The profile that is now active.
+     */
+    fun refreshForActiveProfile(profile: ConfigService.Profile) {
+        audioStreamService.volumeFactor = profile.volume
+        refreshProfileControls(profile.id)
+        speedControl.value = profile.speed
+        pitchControl.value = profile.pitch
+        volumeControl.value = profile.volume * 100.0
+        populating = true
+        try {
+            backendBox.selectedItem = profile.backend
+        } finally {
+            populating = false
+        }
+        updateBackendPanels(profile.backend)
+        loadJob?.cancel()
+        ttsService = null
+        setVoiceControlsEnabled(
+            enabled = false,
+            capabilities = VoiceCapabilities(supportsPitch = profile.backend == TtsBackendId.GOOGLE),
+            pitchTooltip =
+                if (profile.backend == TtsBackendId.GOOGLE) {
+                    null
+                } else {
+                    "Pitch adjustment is not supported by the selected backend."
+                },
+        )
+        loadJob =
+            scope.launch {
+                statusLabel.foreground = Theme.muted
+                statusLabel.text = "Switching to ${profile.name}…"
+                try {
+                    val service = ttsProvider.syncWithActiveProfile()
+                    applyLoadedService(service)
+                    if (frame.isVisible &&
+                        profile.backend == TtsBackendId.PIPER &&
+                        piperCatalog.isEmpty() &&
+                        piperJob?.isActive != true
+                    ) {
+                        loadPiperCatalog()
+                    }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    LOGGER.warn("Failed to switch to profile '${profile.name}'", e)
+                    showError("Couldn't load profile '${profile.name}': ${e.message ?: e.javaClass.simpleName}")
+                }
+            }
     }
 
     /** Updates the subtitles section from [subtitles], e.g. after the tray toggled the page. */
@@ -291,7 +362,16 @@ class SettingsWindow(
             contentPanel.add(component, constraints)
         }
 
-        add(heading("Voice"), 0)
+        add(heading("Profile"), 0)
+        add(profileBox, 8)
+        val profileActions = JPanel(FlowLayout(FlowLayout.TRAILING, 6, 0))
+        profileActions.add(newProfileButton)
+        profileActions.add(renameProfileButton)
+        profileActions.add(deleteProfileButton)
+        add(profileActions, 6)
+
+        add(JSeparator(), 10)
+        add(heading("Voice"), 12)
         add(JLabel("Backend"), 10)
         add(backendBox, 4)
 
@@ -338,6 +418,7 @@ class SettingsWindow(
         subtitleHintLabel.font = subtitleHintLabel.font.deriveFont(12f)
         add(subtitleHintLabel, 6)
 
+        profileBox.renderer = ProfileRenderer()
         languageBox.renderer = LanguageRenderer()
         piperLanguageFilterBox.renderer = PiperLanguageFilterRenderer()
         piperCatalogBox.renderer = PiperVoiceRenderer()
@@ -450,6 +531,15 @@ class SettingsWindow(
 
     /** Attaches the listeners that apply and persist each control's value. */
     private fun wireControls() {
+        profileBox.addActionListener {
+            val selected = profileBox.selectedItem as? ConfigService.Profile
+            if (!populating && selected != null && selected.id != ConfigService.userSettings.activeProfileId) {
+                onSelectProfile(selected.id)
+            }
+        }
+        newProfileButton.addActionListener { createProfile() }
+        renameProfileButton.addActionListener { renameActiveProfile() }
+        deleteProfileButton.addActionListener { deleteActiveProfile() }
         backendBox.addActionListener {
             val selected = backendBox.selectedItem as? TtsBackendId
             if (!populating && selected != null) {
@@ -522,17 +612,19 @@ class SettingsWindow(
     }
 
     /**
-     * Shows the persisted backend, speed, pitch and volume before the TTS service is available,
-     * and disables the controls that need the service.
+     * Shows the persisted profile, backend, speed, pitch and volume before the TTS service is
+     * available, and disables the controls that need the service.
      */
     private fun showInitialValues() {
         val settings = ConfigService.userSettings
-        speedControl.value = settings.speed
-        pitchControl.value = settings.pitch
+        val profile = settings.activeProfile
+        refreshProfileControls(profile.id)
+        speedControl.value = profile.speed
+        pitchControl.value = profile.pitch
         volumeControl.value = audioStreamService.volumeFactor * 100.0
         populating = true
         try {
-            backendBox.selectedItem = settings.backend
+            backendBox.selectedItem = profile.backend
             googleApiKeyField.text = settings.googleApiKey
             speakerPlaybackCheckBox.isSelected = settings.speakerPlaybackEnabled
         } finally {
@@ -563,6 +655,75 @@ class SettingsWindow(
             } else {
                 "Off. Spoken text plays only to the virtual mic."
             }
+    }
+
+    /** Rebuilds the profile selector model and Delete button state without firing listeners. */
+    private fun refreshProfileControls(activeProfileId: String) {
+        val profiles = ConfigService.userSettings.profiles
+        val wasPopulating = populating
+        populating = true
+        try {
+            profileBox.model = DefaultComboBoxModel(profiles.toTypedArray())
+            profileBox.selectedItem = profiles.firstOrNull { it.id == activeProfileId } ?: profiles.firstOrNull()
+            deleteProfileButton.isEnabled = profiles.size > 1
+        } finally {
+            populating = wasPopulating
+        }
+    }
+
+    /** Prompts for a new profile name, copies the active profile, activates it, and notifies listeners. */
+    private fun createProfile() {
+        val name = JOptionPane.showInputDialog(frame, "Profile name:", "New profile", JOptionPane.PLAIN_MESSAGE) ?: return
+        try {
+            val created = ConfigService.createProfile(name)
+            refreshForActiveProfile(created)
+            onProfilesChanged()
+        } catch (e: IllegalArgumentException) {
+            JOptionPane.showMessageDialog(frame, e.message ?: "Invalid profile name.", "New profile", JOptionPane.ERROR_MESSAGE)
+        }
+    }
+
+    /** Prompts for a new name for the active profile, saves it, and notifies listeners. */
+    private fun renameActiveProfile() {
+        val current = ConfigService.userSettings.activeProfile
+        val input =
+            JOptionPane.showInputDialog(
+                frame,
+                "Profile name:",
+                "Rename profile",
+                JOptionPane.PLAIN_MESSAGE,
+                null,
+                null,
+                current.name,
+            ) as? String ?: return
+        try {
+            val renamed = ConfigService.renameProfile(current.id, input)
+            refreshProfileControls(renamed.id)
+            onProfilesChanged()
+        } catch (e: IllegalArgumentException) {
+            JOptionPane.showMessageDialog(frame, e.message ?: "Invalid profile name.", "Rename profile", JOptionPane.ERROR_MESSAGE)
+        }
+    }
+
+    /** Confirms deletion of the active profile, deletes it, and switches to the next active profile. */
+    private fun deleteActiveProfile() {
+        val current = ConfigService.userSettings.activeProfile
+        val choice =
+            JOptionPane.showConfirmDialog(
+                frame,
+                "Delete profile \"${current.name}\"?",
+                "Delete profile",
+                JOptionPane.YES_NO_OPTION,
+                JOptionPane.WARNING_MESSAGE,
+            )
+        if (choice != JOptionPane.YES_OPTION) return
+        try {
+            val nextActive = ConfigService.deleteProfile(current.id)
+            onProfilesChanged()
+            refreshForActiveProfile(nextActive)
+        } catch (e: IllegalArgumentException) {
+            JOptionPane.showMessageDialog(frame, e.message ?: "Couldn't delete profile.", "Delete profile", JOptionPane.ERROR_MESSAGE)
+        }
     }
 
     /** Shows the panel for [backendId], hides the other backend panel, and packs the window. */
@@ -746,9 +907,10 @@ class SettingsWindow(
                     piperCatalog = catalog
                     val languages =
                         listOf(ALL_LANGUAGES) + catalog.map { it.languageCode }.distinct().sortedBy { displayName(it) }
+                    val activeProfile = ConfigService.userSettings.activeProfile
                     val preferredLanguage =
-                        ConfigService.userSettings.backendVoices[TtsBackendId.PIPER.name]?.languageCode
-                            ?: ConfigService.userSettings.languageCode
+                        activeProfile.backendVoices[TtsBackendId.PIPER.name]?.languageCode
+                            ?: activeProfile.languageCode
                     val preferredFilter =
                         if (languages.contains(preferredLanguage)) {
                             preferredLanguage
@@ -837,6 +999,7 @@ class SettingsWindow(
     private fun downloadSelectedPiperVoice() {
         val selected = piperCatalogBox.selectedItem as? PiperVoiceInfo ?: return
         if (piperJob?.isActive == true) return
+        val initiatingProfileId = ConfigService.userSettings.activeProfileId
         piperJob =
             scope.launch {
                 var finished = false
@@ -850,7 +1013,11 @@ class SettingsWindow(
                         }
                     }
                     refreshInstalledPiperKeys()
-                    reloadActivePiperService(selectVoiceKey = selected.key, languageCode = selected.languageCode)
+                    reloadActivePiperService(
+                        selectVoiceKey = selected.key,
+                        languageCode = selected.languageCode,
+                        expectedProfileId = initiatingProfileId,
+                    )
                     setPiperHint("Downloaded ${selected.key}.", Theme.muted)
                 } catch (e: CancellationException) {
                     throw e
@@ -868,13 +1035,19 @@ class SettingsWindow(
     private fun deleteSelectedPiperVoice() {
         val selected = piperCatalogBox.selectedItem as? PiperVoiceInfo ?: return
         if (piperJob?.isActive == true) return
+        val initiatingProfileId = ConfigService.userSettings.activeProfileId
         piperJob =
             scope.launch {
                 setPiperBusy(true, indeterminate = true, message = "Deleting ${selected.key}…")
                 try {
                     withContext(Dispatchers.IO) { piperManager.deleteVoice(selected.key) }
                     refreshInstalledPiperKeys()
-                    reloadActivePiperService(selectVoiceKey = null, languageCode = null)
+                    reloadActivePiperService(
+                        selectVoiceKey = null,
+                        languageCode = null,
+                        expectedProfileId = initiatingProfileId,
+                        reconcileActiveIfMissing = true,
+                    )
                     setPiperHint("Deleted ${selected.key}.", Theme.muted)
                 } catch (e: CancellationException) {
                     throw e
@@ -887,20 +1060,39 @@ class SettingsWindow(
             }
     }
 
-    /** Reloads the active [TTSService] voice cache when Piper is selected. */
+    /**
+     * Reloads the active [TTSService] voice cache when Piper is selected.
+     *
+     * Auto-selects [selectVoiceKey] only if [expectedProfileId] is still active when selection
+     * runs (after [TTSService.refreshVoices] finishes), so a profile switch during download or
+     * voice refresh cannot overwrite the newly active profile's voice. When
+     * [reconcileActiveIfMissing] is `true`, a newly active Piper profile whose saved model was
+     * just deleted is reconciled onto an installed voice.
+     */
     private suspend fun reloadActivePiperService(
         selectVoiceKey: String?,
         languageCode: String?,
+        expectedProfileId: String? = null,
+        reconcileActiveIfMissing: Boolean = false,
     ) {
         val service = ttsService ?: ttsProvider.get()
         if (service.backendId != TtsBackendId.PIPER) return
         withContext(Dispatchers.IO) {
-            service.refreshVoices()
+            service.refreshVoices(
+                expectedProfileId = expectedProfileId,
+                reconcileActiveIfMissing = reconcileActiveIfMissing,
+            )
             if (selectVoiceKey != null && languageCode != null) {
-                service.selectVoice(languageCode, selectVoiceKey)
+                service.selectVoice(languageCode, selectVoiceKey, expectedProfileId = expectedProfileId)
             }
         }
-        applyLoadedService(service)
+        val activeProfile = ConfigService.userSettings.activeProfile
+        if (loadJob?.isActive != true &&
+            service.backendId == activeProfile.backend &&
+            (expectedProfileId == null || reconcileActiveIfMissing || activeProfile.id == expectedProfileId)
+        ) {
+            applyLoadedService(service)
+        }
     }
 
     /** Updates the progress bar during a Piper runtime or voice download. */
@@ -1079,6 +1271,24 @@ class SettingsWindow(
 
     /** Formats a byte count as a compact MB string for download labels. */
     private fun formatSize(bytes: Long): String = "%.1f MB".format(Locale.ROOT, bytes / (1024.0 * 1024.0))
+
+    /** Renders profiles in the profile selector by their display name. */
+    private inner class ProfileRenderer : DefaultListCellRenderer() {
+        override fun getListCellRendererComponent(
+            list: JList<*>?,
+            value: Any?,
+            index: Int,
+            isSelected: Boolean,
+            cellHasFocus: Boolean,
+        ): Component =
+            super.getListCellRendererComponent(
+                list,
+                (value as? ConfigService.Profile)?.name ?: value,
+                index,
+                isSelected,
+                cellHasFocus,
+            )
+    }
 
     /** Renders language codes in the language list by their human-readable names. */
     private inner class LanguageRenderer : DefaultListCellRenderer() {

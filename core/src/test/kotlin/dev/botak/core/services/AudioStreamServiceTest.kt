@@ -1,10 +1,7 @@
 package dev.botak.core.services
 
-import io.mockk.Runs
 import io.mockk.every
-import io.mockk.just
 import io.mockk.mockk
-import io.mockk.mockkObject
 import io.mockk.mockkStatic
 import io.mockk.unmockkObject
 import io.mockk.unmockkStatic
@@ -265,46 +262,100 @@ class AudioStreamServiceTest {
     // ---------- persistVolumeFactor ----------
 
     /**
-     * `persistVolumeFactor()` writes the current factor into the persisted user settings and
-     * calls [ConfigService.saveUserSettings].
-     *
-     * [ConfigService] is mocked via `mockkObject` so `saveUserSettings()` is a no-op and no real
-     * `settings.json` file is written to disk. The service captured its `USER_SETTINGS` reference
-     * at class-load time from the real [ConfigService.userSettings]; we capture that same instance
-     * before mocking and stub the mocked getter to return it, so the mutation performed by
-     * `persistVolumeFactor()` is observable through the stubbed getter.
+     * `persistVolumeFactor()` writes the current factor into the active profile and calls
+     * [ConfigService.saveUserSettings] without modifying inactive profiles.
      */
     @Test
-    fun `persistVolumeFactor writes volume to userSettings and saves`() {
-        // Capture the real shared UserSettings instance before the object mock takes over the getter.
-        val sharedSettings = ConfigService.userSettings
-        mockkObject(ConfigService)
-        every { ConfigService.userSettings } returns sharedSettings
-        every { ConfigService.saveUserSettings() } just Runs
+    fun `persistVolumeFactor writes volume to active profile only and saves`() {
+        val originalSettingsFile = ConfigService.settingsFile
+        val originalProfiles =
+            ConfigService.withSettingsLock { settings ->
+                settings.profiles.map { it.copy(backendVoices = it.backendVoices.toMutableMap()) }
+            }
+        val originalActiveId = ConfigService.userSettings.activeProfileId
+        val tempFile = kotlin.io.path.createTempFile("audio-stream-vol", ".json").toFile()
+        tempFile.delete()
+        ConfigService.settingsFile = tempFile
+        val first =
+            ConfigService.Profile(
+                id = "p1",
+                name = "One",
+                languageCode = "id-ID",
+                voiceName = "id-ID-Wavenet-D",
+                volume = 0.8f,
+            )
+        val second =
+            ConfigService.Profile(
+                id = "p2",
+                name = "Two",
+                languageCode = "en-US",
+                voiceName = "en-US-Wavenet-D",
+                volume = 0.4f,
+            )
+        ConfigService.withSettingsLock { settings ->
+            settings.profiles.clear()
+            settings.profiles.addAll(listOf(first, second))
+            settings.activeProfileId = "p2"
+        }
+        try {
+            service.volumeFactor = 1.5f
+            service.persistVolumeFactor()
 
-        service.volumeFactor = 1.5f
-        service.persistVolumeFactor()
-
-        assertEquals(1.5f, ConfigService.userSettings.volume)
-        verify { ConfigService.saveUserSettings() }
+            val reloaded = ConfigService.loadUserSettings()
+            assertEquals(0.8f, reloaded.profiles.first { it.id == "p1" }.volume)
+            assertEquals(1.5f, reloaded.profiles.first { it.id == "p2" }.volume)
+        } finally {
+            ConfigService.withSettingsLock { settings ->
+                settings.profiles.clear()
+                settings.profiles.addAll(originalProfiles)
+                settings.activeProfileId = originalActiveId
+            }
+            ConfigService.settingsFile = originalSettingsFile
+            tempFile.delete()
+        }
     }
 
     /**
-     * `persistVolumeFactor()` persists the lower-bound volume `0.0` correctly and calls
-     * [ConfigService.saveUserSettings] exactly once.
+     * `persistVolumeFactor()` persists the lower-bound volume `0.0` correctly to disk.
      */
     @Test
     fun `persistVolumeFactor persists 0_0`() {
-        val sharedSettings = ConfigService.userSettings
-        mockkObject(ConfigService)
-        every { ConfigService.userSettings } returns sharedSettings
-        every { ConfigService.saveUserSettings() } just Runs
+        val originalSettingsFile = ConfigService.settingsFile
+        val originalProfiles =
+            ConfigService.withSettingsLock { settings ->
+                settings.profiles.map { it.copy(backendVoices = it.backendVoices.toMutableMap()) }
+            }
+        val originalActiveId = ConfigService.userSettings.activeProfileId
+        val tempFile = kotlin.io.path.createTempFile("audio-stream-vol-zero", ".json").toFile()
+        tempFile.delete()
+        ConfigService.settingsFile = tempFile
+        val profile =
+            ConfigService.Profile(
+                id = "p1",
+                name = "Default",
+                languageCode = "id-ID",
+                voiceName = "id-ID-Wavenet-D",
+                volume = 1.0f,
+            )
+        ConfigService.withSettingsLock { settings ->
+            settings.profiles.clear()
+            settings.profiles.add(profile)
+            settings.activeProfileId = "p1"
+        }
+        try {
+            service.volumeFactor = 0.0f
+            service.persistVolumeFactor()
 
-        service.volumeFactor = 0.0f
-        service.persistVolumeFactor()
-
-        assertEquals(0.0f, ConfigService.userSettings.volume)
-        verify(exactly = 1) { ConfigService.saveUserSettings() }
+            assertEquals(0.0f, ConfigService.loadUserSettings().activeProfile.volume)
+        } finally {
+            ConfigService.withSettingsLock { settings ->
+                settings.profiles.clear()
+                settings.profiles.addAll(originalProfiles)
+                settings.activeProfileId = originalActiveId
+            }
+            ConfigService.settingsFile = originalSettingsFile
+            tempFile.delete()
+        }
     }
 
     // ---------- streaming error path ----------
