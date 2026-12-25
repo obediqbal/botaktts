@@ -8,6 +8,8 @@ import io.mockk.mockkStatic
 import io.mockk.unmockkObject
 import io.mockk.unmockkStatic
 import io.mockk.verify
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.runTest
 import javax.sound.sampled.AudioFormat
 import javax.sound.sampled.AudioSystem
@@ -16,6 +18,8 @@ import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
+import kotlin.test.assertSame
+import kotlin.test.assertTrue
 
 /**
  * Unit tests for [AudioStreamService].
@@ -369,6 +373,146 @@ class AudioStreamServiceTest {
             )
 
             unmockkStatic(AudioSystem::class)
+        }
+
+    // ---------- runPlaybackOutputs ----------
+
+    /** Both outputs start concurrently; a sequential implementation would deadlock on the rendezvous. */
+    @Test
+    fun `runPlaybackOutputs runs both outputs concurrently`() =
+        runTest {
+            val primaryStarted = CompletableDeferred<Unit>()
+            val secondaryStarted = CompletableDeferred<Unit>()
+            var primaryFinished = false
+            var secondaryFinished = false
+
+            service.runPlaybackOutputs(
+                primary = {
+                    primaryStarted.complete(Unit)
+                    secondaryStarted.await()
+                    primaryFinished = true
+                },
+                secondary = {
+                    secondaryStarted.complete(Unit)
+                    primaryStarted.await()
+                    secondaryFinished = true
+                },
+            )
+
+            assertTrue(primaryFinished)
+            assertTrue(secondaryFinished)
+        }
+
+    /** When primary fails while secondary is still running, secondary finishes before primary's error is rethrown. */
+    @Test
+    fun `runPlaybackOutputs waits for secondary to finish before rethrowing primary failure`() =
+        runTest {
+            val primaryError = IllegalStateException("virtual audio failed")
+            val primaryFailed = CompletableDeferred<Unit>()
+            var secondaryFinished = false
+            var reportedSecondaryError: Throwable? = null
+
+            val thrown =
+                assertFailsWith<IllegalStateException> {
+                    service.runPlaybackOutputs(
+                        primary = {
+                            primaryFailed.complete(Unit)
+                            throw primaryError
+                        },
+                        secondary = {
+                            primaryFailed.await()
+                            secondaryFinished = true
+                        },
+                        onSecondaryFailure = { reportedSecondaryError = it },
+                    )
+                }
+
+            assertEquals(primaryError.message, thrown.message)
+            assertTrue(secondaryFinished)
+            assertEquals(null, reportedSecondaryError)
+        }
+
+    /** A secondary-only failure invokes [onSecondaryFailure] and does not fail the primary output. */
+    @Test
+    fun `runPlaybackOutputs reports secondary-only failure without throwing`() =
+        runTest {
+            val secondaryError = IllegalStateException("speakers unavailable")
+            var primaryFinished = false
+            var reportedSecondaryError: Throwable? = null
+
+            service.runPlaybackOutputs(
+                primary = { primaryFinished = true },
+                secondary = { throw secondaryError },
+                onSecondaryFailure = { reportedSecondaryError = it },
+            )
+
+            assertTrue(primaryFinished)
+            assertSame(secondaryError, reportedSecondaryError)
+        }
+
+    /** When both outputs fail, the secondary error is reported and the primary error is rethrown. */
+    @Test
+    fun `runPlaybackOutputs reports secondary failure and rethrows primary when both fail`() =
+        runTest {
+            val primaryError = IllegalStateException("virtual audio failed")
+            val secondaryError = IllegalStateException("speakers unavailable")
+            var reportedSecondaryError: Throwable? = null
+
+            val thrown =
+                assertFailsWith<IllegalStateException> {
+                    service.runPlaybackOutputs(
+                        primary = { throw primaryError },
+                        secondary = { throw secondaryError },
+                        onSecondaryFailure = { reportedSecondaryError = it },
+                    )
+                }
+
+            assertEquals(primaryError.message, thrown.message)
+            assertSame(secondaryError, reportedSecondaryError)
+        }
+
+    /** Cancelling the caller cancels both primary and secondary outputs. */
+    @Test
+    fun `runPlaybackOutputs cancels both outputs when caller is cancelled`() =
+        runTest {
+            val primaryStarted = CompletableDeferred<Unit>()
+            val secondaryStarted = CompletableDeferred<Unit>()
+            val neverCompletes = CompletableDeferred<Unit>()
+            var primaryCancelled = false
+            var secondaryCancelled = false
+            var secondaryFailureReported = false
+
+            val job =
+                launch {
+                    service.runPlaybackOutputs(
+                        primary = {
+                            primaryStarted.complete(Unit)
+                            try {
+                                neverCompletes.await()
+                            } finally {
+                                primaryCancelled = true
+                            }
+                        },
+                        secondary = {
+                            secondaryStarted.complete(Unit)
+                            try {
+                                neverCompletes.await()
+                            } finally {
+                                secondaryCancelled = true
+                            }
+                        },
+                        onSecondaryFailure = { secondaryFailureReported = true },
+                    )
+                }
+
+            primaryStarted.await()
+            secondaryStarted.await()
+            job.cancel()
+            job.join()
+
+            assertTrue(primaryCancelled)
+            assertTrue(secondaryCancelled)
+            assertFalse(secondaryFailureReported)
         }
 
     // ---------- streamAudio resource cleanup (intentionally not covered) ----------

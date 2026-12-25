@@ -99,8 +99,9 @@ interface SubtitleControl {
  * on-demand Piper runtime and voice model downloads, choose a language and voice, and adjust speed,
  * pitch and volume, each with a slider for quick changes and a number field for exact values. A
  * preview section synthesizes and plays back arbitrary text through
- * the system speakers, and a subtitles section switches the OBS browser-source page on or off and
- * shows its address.
+ * the system speakers, a playback section toggles whether spoken text also plays through the
+ * default speakers while streaming to the virtual microphone, and a subtitles section switches the
+ * OBS browser-source page on or off and shows its address.
  *
  * The backend selector stays enabled even if the active backend fails to connect, so the user can
  * always switch away from an unreachable service.
@@ -177,6 +178,8 @@ class SettingsWindow(
         )
     private val previewButton = JButton("Play preview")
     private val statusLabel = JLabel(" ")
+    private val speakerPlaybackCheckBox = JCheckBox("Also play through speakers")
+    private val speakerPlaybackHintLabel = JLabel(" ")
     private val subtitlesCheckBox = JCheckBox("Show subtitles in OBS (browser source)")
     private val subtitleUrlField = JTextField()
     private val copyUrlButton = JButton("Copy")
@@ -207,9 +210,10 @@ class SettingsWindow(
 
     /**
      * Shows the window and brings it to the front. Loads the voice list if it is not loaded yet,
-     * refreshes the active backend panel, and refreshes the subtitles section.
+     * refreshes the active backend panel, and refreshes the playback and subtitles sections.
      */
     fun show() {
+        refreshSpeakerPlayback()
         refreshSubtitles()
         val activeBackend = ConfigService.userSettings.backend
         populating = true
@@ -315,6 +319,13 @@ class SettingsWindow(
         previewArea.wrapStyleWord = true
         add(JScrollPane(previewArea), 8)
         add(trailing(previewButton), 8)
+
+        add(JSeparator(), 12)
+        add(heading("Playback"), 12)
+        add(speakerPlaybackCheckBox, 8)
+        speakerPlaybackHintLabel.font = speakerPlaybackHintLabel.font.deriveFont(12f)
+        speakerPlaybackHintLabel.foreground = Theme.muted
+        add(speakerPlaybackHintLabel, 6)
 
         add(JSeparator(), 12)
         add(heading("OBS subtitles"), 12)
@@ -491,6 +502,14 @@ class SettingsWindow(
         piperDeleteVoiceButton.addActionListener { deleteSelectedPiperVoice() }
 
         previewButton.addActionListener { playPreview() }
+        speakerPlaybackCheckBox.addActionListener {
+            if (!populating) {
+                val enabled = speakerPlaybackCheckBox.isSelected
+                ConfigService.userSettings.speakerPlaybackEnabled = enabled
+                ConfigService.saveUserSettings()
+                refreshSpeakerPlaybackHint(enabled)
+            }
+        }
         subtitlesCheckBox.addActionListener {
             if (!populating) {
                 subtitles.setEnabled(subtitlesCheckBox.isSelected)
@@ -515,10 +534,35 @@ class SettingsWindow(
         try {
             backendBox.selectedItem = settings.backend
             googleApiKeyField.text = settings.googleApiKey
+            speakerPlaybackCheckBox.isSelected = settings.speakerPlaybackEnabled
         } finally {
             populating = false
         }
+        refreshSpeakerPlaybackHint(settings.speakerPlaybackEnabled)
         setVoiceControlsEnabled(false, capabilities = VoiceCapabilities())
+    }
+
+    /** Updates the speaker playback checkbox and hint text from persisted user settings. */
+    private fun refreshSpeakerPlayback() {
+        val enabled = ConfigService.userSettings.speakerPlaybackEnabled
+        populating = true
+        try {
+            speakerPlaybackCheckBox.isSelected = enabled
+        } finally {
+            populating = false
+        }
+        refreshSpeakerPlaybackHint(enabled)
+    }
+
+    /** Updates the speaker playback hint label to reflect whether dual playback is [enabled]. */
+    private fun refreshSpeakerPlaybackHint(enabled: Boolean) {
+        speakerPlaybackHintLabel.foreground = Theme.muted
+        speakerPlaybackHintLabel.text =
+            if (enabled) {
+                "Hear spoken text on your default speakers while it plays to the virtual mic."
+            } else {
+                "Off. Spoken text plays only to the virtual mic."
+            }
     }
 
     /** Shows the panel for [backendId], hides the other backend panel, and packs the window. */

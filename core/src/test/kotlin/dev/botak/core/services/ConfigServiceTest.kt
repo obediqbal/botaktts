@@ -267,10 +267,12 @@ class ConfigServiceTest {
         val originalBackend = ConfigService.userSettings.backend
         val originalVoices = ConfigService.userSettings.backendVoices.toMutableMap()
         val originalGoogleApiKey = ConfigService.userSettings.googleApiKey
+        val originalSpeakerPlayback = ConfigService.userSettings.speakerPlaybackEnabled
         ConfigService.userSettings.subtitlesEnabled = false
         ConfigService.userSettings.backend = TtsBackendId.GOOGLE
         ConfigService.userSettings.backendVoices.clear()
         ConfigService.userSettings.googleApiKey = ""
+        ConfigService.userSettings.speakerPlaybackEnabled = false
 
         try {
             ConfigService.saveUserSettings()
@@ -297,6 +299,7 @@ class ConfigServiceTest {
             ConfigService.userSettings.backendVoices.clear()
             ConfigService.userSettings.backendVoices.putAll(originalVoices)
             ConfigService.userSettings.googleApiKey = originalGoogleApiKey
+            ConfigService.userSettings.speakerPlaybackEnabled = originalSpeakerPlayback
         }
     }
 
@@ -371,6 +374,39 @@ class ConfigServiceTest {
 
         // the file should not have been created since the parent is missing
         assertFalse(unreachable.exists())
+    }
+
+    // ------------------------------------------------------------------
+    // Speaker playback settings
+    // ------------------------------------------------------------------
+
+    /** Speaker playback is disabled by default when the settings file is missing. */
+    @Test
+    fun `loadUserSettings defaults speakerPlaybackEnabled to false when file is missing`() {
+        assertFalse(ConfigService.loadUserSettings().speakerPlaybackEnabled)
+    }
+
+    /** A settings JSON without `speakerPlaybackEnabled` defaults it to `false`. */
+    @Test
+    fun `settings json missing speakerPlaybackEnabled defaults to false`() {
+        ConfigService.settingsFile.writeText(
+            """{"languageCode":"en-US","voiceName":"en-US-Wavenet-D","pitch":0.0,"speed":1.0,"volume":1.0}""",
+        )
+        assertFalse(ConfigService.loadUserSettings().speakerPlaybackEnabled)
+    }
+
+    /** The speaker playback flag survives a save/load round-trip when enabled. */
+    @Test
+    fun `speakerPlaybackEnabled round-trips true through save and load`() {
+        val original = ConfigService.userSettings.speakerPlaybackEnabled
+        try {
+            ConfigService.userSettings.speakerPlaybackEnabled = true
+            ConfigService.saveUserSettings()
+
+            assertTrue(ConfigService.loadUserSettings().speakerPlaybackEnabled)
+        } finally {
+            ConfigService.userSettings.speakerPlaybackEnabled = original
+        }
     }
 
     // ------------------------------------------------------------------
