@@ -221,7 +221,15 @@ class SettingsWindow(
     private val googleApiKeyEchoChar = googleApiKeyField.echoChar
     private val googleShowKeyToggle = JToggleButton("Show")
     private val googleApplyKeyButton = JButton("Apply")
-    private val googleHintLabel = JLabel(" ")
+    private val googleHintLabel =
+        JTextArea().apply {
+            isEditable = false
+            isFocusable = false
+            isOpaque = false
+            lineWrap = true
+            wrapStyleWord = true
+            border = BorderFactory.createEmptyBorder()
+        }
 
     // Piper on-demand download controls (always shown in the General tab).
     private val piperPanel = JPanel(GridBagLayout())
@@ -317,7 +325,7 @@ class SettingsWindow(
         } finally {
             populating = false
         }
-        googleHintLabel.isVisible = false
+        clearGoogleHint()
         updateBackendPanels(activeBackend)
         if (ttsService == null && loadJob?.isActive != true) {
             loadVoices()
@@ -350,8 +358,7 @@ class SettingsWindow(
         } finally {
             populating = false
         }
-        googleHintLabel.isVisible = false
-        googleHintLabel.toolTipText = null
+        clearGoogleHint()
         updateBackendPanels(profile.backend)
         loadJob?.cancel()
         ttsService = null
@@ -701,14 +708,14 @@ class SettingsWindow(
             add(
                 JButton(InfoIcon).apply {
                     toolTipText = tooltip
-                    isContentAreaFilled = false
                     cursor = Cursor.getPredefinedCursor(Cursor.HAND_CURSOR)
                     margin = Insets(0, 0, 0, 0)
                     putClientProperty(
                         FlatClientProperties.STYLE,
                         "background: #00000000; hoverBackground: #00000000; pressedBackground: #00000000; " +
                             "borderColor: #00000000; hoverBorderColor: #00000000; focusedBorderColor: #7a7e85; " +
-                            "borderWidth: 1; innerFocusWidth: 0; focusWidth: 0; arc: 4; margin: 2,2,2,2",
+                            "borderWidth: 1; innerFocusWidth: 0; focusWidth: 0; arc: 4; margin: 2,2,2,2; " +
+                            "minimumWidth: 0; minimumHeight: 0",
                     )
                     accessibleContext.accessibleName = "Info"
                     accessibleContext.accessibleDescription = tooltip
@@ -983,25 +990,28 @@ class SettingsWindow(
                 }
             }
         } else if (googleHintLabel.isVisible) {
-            googleHintLabel.isVisible = false
-            googleHintLabel.toolTipText = null
+            clearGoogleHint()
             resizeFrame()
         }
     }
 
-    /** Shows [message] beside the Google Cloud API key controls using [color]. */
+    /** Shows wrapped [message] beside the Google Cloud API key controls using [color]. */
     private fun showGoogleHint(
         message: String,
         color: java.awt.Color,
     ) {
-        val wasVisible = googleHintLabel.isVisible
         googleHintLabel.foreground = color
         googleHintLabel.text = message
         googleHintLabel.toolTipText = message
         googleHintLabel.isVisible = true
-        if (!wasVisible) {
-            resizeFrame()
-        }
+        resizeFrame()
+    }
+
+    /** Hides the Google Cloud API key status message and clears its tooltip. */
+    private fun clearGoogleHint() {
+        googleHintLabel.text = ""
+        googleHintLabel.toolTipText = null
+        googleHintLabel.isVisible = false
     }
 
     /**
@@ -1010,6 +1020,11 @@ class SettingsWindow(
      * when switching tabs.
      */
     private fun resizeFrame() {
+        if (googleHintLabel.isVisible) {
+            val hintWidth = (googlePanel.width - 20).coerceAtLeast(CONTENT_WIDTH - 64)
+            googleHintLabel.preferredSize = null
+            googleHintLabel.setSize(hintWidth, Short.MAX_VALUE.toInt())
+        }
         profilePanel.preferredSize = null
         generalPanel.preferredSize = null
         val contentHeight = maxOf(profilePanel.preferredSize.height, generalPanel.preferredSize.height)
@@ -1075,6 +1090,9 @@ class SettingsWindow(
                     "Pitch adjustment is not supported by the selected backend."
                 },
         )
+        if (onResult == null) {
+            clearGoogleHint()
+        }
         updateBackendPanels(backendId)
 
         loadJob =
