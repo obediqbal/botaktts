@@ -56,14 +56,26 @@ data class VoiceSelection(
 )
 
 /**
+ * Describes which synthesis parameters a [TtsBackend] honors for a given voice.
+ *
+ * @property supportsSpeed Whether speaking rate adjustments are honored for the voice.
+ * @property supportsPitch Whether pitch adjustments are honored for the voice.
+ */
+data class VoiceCapabilities(
+    val supportsSpeed: Boolean = true,
+    val supportsPitch: Boolean = true,
+)
+
+/**
  * Parameters for a single synthesis call passed to a [TtsBackend].
  *
  * @property text Plain text to speak.
  * @property languageCode BCP-47 language code of the selected voice.
  * @property voiceName Backend-specific voice identifier.
- * @property speed Speaking rate multiplier in `0.25..4.0` (`1.0` is normal speed).
- * @property pitch Pitch adjustment in semitones in `-20.0..20.0`. Ignored by backends whose
- *   [TtsBackend.supportsPitch] is `false`.
+ * @property speed Speaking rate multiplier in `0.25..4.0` (`1.0` is normal speed). Ignored when
+ *   [TtsBackend.voiceCapabilities] reports `supportsSpeed = false` for [voiceName].
+ * @property pitch Pitch adjustment in semitones in `-20.0..20.0`. Ignored when
+ *   [TtsBackend.voiceCapabilities] reports `supportsPitch = false` for [voiceName].
  * @property sampleRateHz Preferred sample rate in hertz for backends that allow requesting one.
  */
 data class SynthesisRequest(
@@ -121,8 +133,13 @@ interface TtsBackend {
     /** Identifier of this backend. */
     val id: TtsBackendId
 
-    /** Whether this backend honors [SynthesisRequest.pitch]. */
-    val supportsPitch: Boolean
+    /**
+     * Returns the synthesis parameter capabilities supported for [voiceName].
+     *
+     * @param voiceName Backend-specific voice identifier.
+     * @return [VoiceCapabilities] indicating whether speed and pitch adjustments are honored.
+     */
+    fun voiceCapabilities(voiceName: String): VoiceCapabilities
 
     /**
      * Returns every voice currently available from this backend.

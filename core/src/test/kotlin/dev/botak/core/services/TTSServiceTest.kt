@@ -124,6 +124,54 @@ class TTSServiceTest {
     }
 
     @Test
+    fun `buildAudioConfig allows null pitch and speakingRate`() {
+        val config = GoogleTtsBackend.buildAudioConfig(speed = null, pitch = null, sampleRateHertz = 24000)
+
+        assertEquals(AudioConfig.LINEAR16, config.audioEncoding)
+        assertNull(config.pitch)
+        assertNull(config.speakingRate)
+        assertEquals(24000, config.sampleRateHertz)
+    }
+
+    @Test
+    fun `capabilitiesForVoice classifies voice families accurately`() {
+        assertEquals(
+            VoiceCapabilities(supportsSpeed = true, supportsPitch = false),
+            GoogleTtsBackend.capabilitiesForVoice("id-ID-Chirp3-HD-Kore"),
+        )
+        assertEquals(
+            VoiceCapabilities(supportsSpeed = false, supportsPitch = false),
+            GoogleTtsBackend.capabilitiesForVoice("en-US-Chirp-HD-D"),
+        )
+        assertEquals(
+            VoiceCapabilities(supportsSpeed = false, supportsPitch = false),
+            GoogleTtsBackend.capabilitiesForVoice("en-US-Journey-O"),
+        )
+        listOf(
+            "en-US-Wavenet-D",
+            "en-US-Neural2-A",
+            "en-US-Standard-A",
+            "en-US-Studio-O",
+            "",
+            "en-US-MyJourney-A",
+        ).forEach { voiceName ->
+            assertEquals(
+                VoiceCapabilities(supportsSpeed = true, supportsPitch = true),
+                GoogleTtsBackend.capabilitiesForVoice(voiceName),
+                "Expected full capabilities for '$voiceName'",
+            )
+        }
+    }
+
+    @Test
+    fun `PiperTtsBackend reports speed supported and pitch unsupported`() {
+        assertEquals(
+            VoiceCapabilities(supportsSpeed = true, supportsPitch = false),
+            PiperTtsBackend().voiceCapabilities("any"),
+        )
+    }
+
+    @Test
     fun `filterVoicesByLanguage returns only voices supporting the given code`() {
         val usOnly = voice("us-only", listOf("en-US"))
         val gbOnly = voice("gb-only", listOf("en-GB"))
@@ -213,7 +261,7 @@ class TTSServiceTest {
     }
 
     @Test
-    fun `GoogleTtsBackend retries once with neutral pitch on unsupported-pitch error`() {
+    fun `GoogleTtsBackend omits pitch for Chirp3-HD without retrying`() {
         val pcmData = byteArrayOf(0x34, 0x12, 0x78, 0x56)
         val wavData = wavBytes(pcmData)
         val client = mockk<GoogleTtsClient>()
@@ -223,9 +271,6 @@ class TTSServiceTest {
             client.synthesize("hello", "id-ID", "id-ID-Chirp3-HD-Kore", capture(configSlot))
         } answers {
             configs.add(configSlot.captured)
-            if (configs.size == 1) {
-                throw TtsApiException(400, "INVALID_ARGUMENT", "This voice does not support pitch parameters at this time.")
-            }
             wavData
         }
 
@@ -234,7 +279,79 @@ class TTSServiceTest {
 
         assertEquals(24000, audio.sampleRateHz)
         assertEquals(pcmData.toList(), audio.pcmBytes.toList())
-        assertEquals(listOf(4.0, 0.0), configs.map { it.pitch })
+        assertEquals(1, configs.size)
+        assertEquals(1.25, configs[0].speakingRate)
+        assertNull(configs[0].pitch)
+    }
+
+    @Test
+    fun `GoogleTtsBackend omits both pitch and speakingRate for Chirp-HD and Journey`() {
+        val wavData = wavBytes(byteArrayOf(0x01, 0x02))
+        listOf("en-US-Chirp-HD-D", "en-US-Journey-O").forEach { voiceName ->
+            val client = mockk<GoogleTtsClient>()
+            val configs = mutableListOf<AudioConfig>()
+            val configSlot = slot<AudioConfig>()
+            every {
+                client.synthesize("hello", "en-US", voiceName, capture(configSlot))
+            } answers {
+                configs.add(configSlot.captured)
+                wavData
+            }
+
+            val backend = GoogleTtsBackend(client)
+            backend.synthesize(SynthesisRequest("hello", "en-US", voiceName, 1.5, -2.0, 24000))
+
+            assertEquals(1, configs.size, "Expected single request for $voiceName")
+            assertNull(configs[0].speakingRate, "Expected speakingRate omitted for $voiceName")
+            assertNull(configs[0].pitch, "Expected pitch omitted for $voiceName")
+        }
+    }
+
+    @Test
+    fun `GoogleTtsBackend sends both pitch and speakingRate for WaveNet`() {
+        val wavData = wavBytes(byteArrayOf(0x01, 0x02))
+        val client = mockk<GoogleTtsClient>()
+        val configs = mutableListOf<AudioConfig>()
+        val configSlot = slot<AudioConfig>()
+        every {
+            client.synthesize("hello", "en-US", "en-US-Wavenet-D", capture(configSlot))
+        } answers {
+            configs.add(configSlot.captured)
+            wavData
+        }
+
+        val backend = GoogleTtsBackend(client)
+        backend.synthesize(SynthesisRequest("hello", "en-US", "en-US-Wavenet-D", 1.25, 3.0, 24000))
+
+        assertEquals(1, configs.size)
+        assertEquals(1.25, configs[0].speakingRate)
+        assertEquals(3.0, configs[0].pitch)
+    }
+
+    @Test
+    fun `GoogleTtsBackend retries once with omitted pitch for unknown voice rejecting pitch`() {
+        val pcmData = byteArrayOf(0x34, 0x12, 0x78, 0x56)
+        val wavData = wavBytes(pcmData)
+        val client = mockk<GoogleTtsClient>()
+        val configs = mutableListOf<AudioConfig>()
+        val configSlot = slot<AudioConfig>()
+        every {
+            client.synthesize("hello", "en-US", "en-US-FutureVoice-X", capture(configSlot))
+        } answers {
+            configs.add(configSlot.captured)
+            if (configs.size == 1) {
+                throw TtsApiException(400, "INVALID_ARGUMENT", "This voice does not support pitch parameters at this time.")
+            }
+            wavData
+        }
+
+        val backend = GoogleTtsBackend(client)
+        val audio = backend.synthesize(SynthesisRequest("hello", "en-US", "en-US-FutureVoice-X", 1.25, 4.0, 24000))
+
+        assertEquals(24000, audio.sampleRateHz)
+        assertEquals(pcmData.toList(), audio.pcmBytes.toList())
+        assertEquals(listOf(4.0, null), configs.map { it.pitch })
+        assertEquals(listOf(1.25, 1.25), configs.map { it.speakingRate })
     }
 
     @Test
@@ -249,7 +366,9 @@ class TTSServiceTest {
             val fakeBackend =
                 object : TtsBackend {
                     override val id: TtsBackendId = TtsBackendId.PIPER
-                    override val supportsPitch: Boolean = false
+
+                    override fun voiceCapabilities(voiceName: String): VoiceCapabilities =
+                        VoiceCapabilities(supportsSpeed = true, supportsPitch = false)
 
                     override fun listVoices(): List<Voice> = listOf(voice("id_ID-news_tts-medium", listOf("id-ID")))
 
@@ -282,7 +401,9 @@ class TTSServiceTest {
             val fakeBackend =
                 object : TtsBackend {
                     override val id: TtsBackendId = TtsBackendId.PIPER
-                    override val supportsPitch: Boolean = false
+
+                    override fun voiceCapabilities(voiceName: String): VoiceCapabilities =
+                        VoiceCapabilities(supportsSpeed = true, supportsPitch = false)
 
                     override fun listVoices(): List<Voice> = voices
 
@@ -294,7 +415,7 @@ class TTSServiceTest {
 
             val service = TTSService(fakeBackend)
             assertEquals(TtsBackendId.PIPER, service.backendId)
-            assertEquals(false, service.supportsPitch)
+            assertEquals(VoiceCapabilities(supportsSpeed = true, supportsPitch = false), service.voiceCapabilities())
             assertEquals("", service.voiceName)
 
             voices = listOf(voice("id_ID-news_tts-medium", listOf("id-ID")))
