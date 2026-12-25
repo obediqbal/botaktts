@@ -219,10 +219,20 @@ class TTSService(
     /**
      * Clears the cached voice list and reloads it from the active backend, preserving the current
      * voice if it still exists or falling back to the first available voice.
+     *
+     * When [expectedProfileId] is supplied and no longer matches the active profile, the cached
+     * voice list is still refreshed but reconciliation and persistence are skipped so a stale
+     * service's in-memory voice cannot overwrite the newly active profile.
+     *
+     * @param expectedProfileId Optional profile id guard; when non-null and no longer active,
+     *   skips persisting any selection changes.
      */
-    fun refreshVoices() {
-        val (profile, current) =
+    fun refreshVoices(expectedProfileId: String? = null) {
+        val target =
             ConfigService.withSettingsLock { settings ->
+                if (expectedProfileId != null && settings.activeProfileId != expectedProfileId) {
+                    return@withSettingsLock null
+                }
                 val active = settings.activeProfile
                 val preferred =
                     if (languageCode.isNotBlank() && voiceName.isNotBlank()) {
@@ -238,7 +248,8 @@ class TTSService(
                 LOGGER.debug("Fetching all voices from ${backend.id}...")
                 backend.listVoices().also { allVoicesCache = it }
             }
-        reconcileSelection(voices, profile, current, onlyPersistIfChanged = true)
+        if (target == null) return
+        reconcileSelection(voices, target.first, target.second, onlyPersistIfChanged = true)
     }
 
     /**

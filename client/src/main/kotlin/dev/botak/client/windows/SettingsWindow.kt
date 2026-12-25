@@ -1035,13 +1035,18 @@ class SettingsWindow(
     private fun deleteSelectedPiperVoice() {
         val selected = piperCatalogBox.selectedItem as? PiperVoiceInfo ?: return
         if (piperJob?.isActive == true) return
+        val initiatingProfileId = ConfigService.userSettings.activeProfileId
         piperJob =
             scope.launch {
                 setPiperBusy(true, indeterminate = true, message = "Deleting ${selected.key}…")
                 try {
                     withContext(Dispatchers.IO) { piperManager.deleteVoice(selected.key) }
                     refreshInstalledPiperKeys()
-                    reloadActivePiperService(selectVoiceKey = null, languageCode = null)
+                    reloadActivePiperService(
+                        selectVoiceKey = null,
+                        languageCode = null,
+                        expectedProfileId = initiatingProfileId,
+                    )
                     setPiperHint("Deleted ${selected.key}.", Theme.muted)
                 } catch (e: CancellationException) {
                     throw e
@@ -1069,7 +1074,7 @@ class SettingsWindow(
         val service = ttsService ?: ttsProvider.get()
         if (service.backendId != TtsBackendId.PIPER) return
         withContext(Dispatchers.IO) {
-            service.refreshVoices()
+            service.refreshVoices(expectedProfileId = expectedProfileId)
             if (selectVoiceKey != null && languageCode != null) {
                 service.selectVoice(languageCode, selectVoiceKey, expectedProfileId = expectedProfileId)
             }

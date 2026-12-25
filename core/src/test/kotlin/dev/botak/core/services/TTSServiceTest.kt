@@ -703,4 +703,78 @@ class TTSServiceTest {
             tempFile.delete()
         }
     }
+
+    @Test
+    fun `refreshVoices refreshes cache without persisting when expectedProfileId is no longer active`() {
+        val originalSettingsFile = ConfigService.settingsFile
+        val originalProfiles =
+            ConfigService.withSettingsLock { settings ->
+                settings.profiles.map { it.copy(backendVoices = it.backendVoices.toMutableMap()) }
+            }
+        val originalActiveId = ConfigService.userSettings.activeProfileId
+        val tempFile = kotlin.io.path.createTempFile("tts-service-refresh-guard", ".json").toFile()
+        tempFile.delete()
+        ConfigService.settingsFile = tempFile
+        val profileA =
+            ConfigService.Profile(
+                id = "a",
+                name = "A",
+                backend = TtsBackendId.PIPER,
+                languageCode = "id-ID",
+                voiceName = "id_ID-a",
+                backendVoices = mutableMapOf("PIPER" to VoiceSelection("id-ID", "id_ID-a")),
+            )
+        val profileB =
+            ConfigService.Profile(
+                id = "b",
+                name = "B",
+                backend = TtsBackendId.PIPER,
+                languageCode = "en-US",
+                voiceName = "en_US-b",
+                backendVoices = mutableMapOf("PIPER" to VoiceSelection("en-US", "en_US-b")),
+            )
+        ConfigService.withSettingsLock { settings ->
+            settings.profiles.clear()
+            settings.profiles.addAll(listOf(profileA, profileB))
+            settings.activeProfileId = profileA.id
+        }
+        try {
+            var voices = listOf(voice("id_ID-a", listOf("id-ID")), voice("en_US-b", listOf("en-US")))
+            val fakeBackend =
+                object : TtsBackend {
+                    override val id: TtsBackendId = TtsBackendId.PIPER
+
+                    override fun voiceCapabilities(voiceName: String): VoiceCapabilities =
+                        VoiceCapabilities(supportsSpeed = true, supportsPitch = false)
+
+                    override fun listVoices(): List<Voice> = voices
+
+                    override fun synthesize(request: SynthesisRequest): SynthesizedAudio = SynthesizedAudio(ByteArray(0), 22050)
+                }
+
+            val service = TTSService(fakeBackend)
+            assertEquals("id_ID-a", service.voiceName)
+
+            // Switch to profile B before the I/O refresh starts, and add a new downloaded voice.
+            ConfigService.withSettingsLock { it.activeProfileId = profileB.id }
+            voices = voices + voice("id_ID-downloaded", listOf("id-ID"))
+
+            service.refreshVoices(expectedProfileId = profileA.id)
+
+            // Cache includes the new model, while neither profile B nor profile A is overwritten.
+            assertTrue(service.fetchListVoiceNames("id-ID").contains("id_ID-downloaded"))
+            assertEquals("id_ID-a", profileA.voiceName)
+            assertEquals("en_US-b", profileB.voiceName)
+            assertEquals(VoiceSelection("en-US", "en_US-b"), profileB.backendVoices["PIPER"])
+            assertFalse(tempFile.exists())
+        } finally {
+            ConfigService.withSettingsLock { settings ->
+                settings.profiles.clear()
+                settings.profiles.addAll(originalProfiles)
+                settings.activeProfileId = originalActiveId
+            }
+            ConfigService.settingsFile = originalSettingsFile
+            tempFile.delete()
+        }
+    }
 }
