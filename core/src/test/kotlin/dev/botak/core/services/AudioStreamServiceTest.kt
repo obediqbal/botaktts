@@ -3,6 +3,7 @@ package dev.botak.core.services
 import io.mockk.Runs
 import io.mockk.every
 import io.mockk.just
+import io.mockk.mockk
 import io.mockk.mockkObject
 import io.mockk.mockkStatic
 import io.mockk.unmockkObject
@@ -13,11 +14,13 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.runTest
 import javax.sound.sampled.AudioFormat
 import javax.sound.sampled.AudioSystem
+import javax.sound.sampled.Mixer
 import kotlin.test.AfterTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
+import kotlin.test.assertNull
 import kotlin.test.assertSame
 import kotlin.test.assertTrue
 
@@ -513,6 +516,88 @@ class AudioStreamServiceTest {
             assertTrue(primaryCancelled)
             assertTrue(secondaryCancelled)
             assertFalse(secondaryFailureReported)
+        }
+
+    // ---------- selectSpeakerMixerInfo & streamToDistinctSpeakers ----------
+
+    /** Creates a mocked [Mixer.Info] with the given [name]. */
+    private fun mixerInfo(name: String): Mixer.Info =
+        mockk {
+            every { this@mockk.name } returns name
+        }
+
+    /** Excludes the virtual cable (case-insensitively) and the Windows default-output alias. */
+    @Test
+    fun `selectSpeakerMixerInfo skips virtual cable and primary sound driver alias`() {
+        val primaryAlias = mixerInfo("Primary Sound Driver")
+        val virtualCable = mixerInfo("cable input (vb-audio virtual cable)")
+        val speakers = mixerInfo("Speakers (Realtek Audio)")
+
+        val selected =
+            service.selectSpeakerMixerInfo(
+                mixers = arrayOf(primaryAlias, virtualCable, speakers),
+                excludedName = "CABLE Input (VB-Audio Virtual Cable)",
+                supportsPlayback = { true },
+            )
+
+        assertSame(speakers, selected)
+    }
+
+    /** Skips distinct mixers that do not support any candidate playback format. */
+    @Test
+    fun `selectSpeakerMixerInfo skips unsupported mixers and picks supported fallback device`() {
+        val portMixer = mixerInfo("Port Speakers (Realtek Audio)")
+        val virtualCable = mixerInfo("CABLE Input (VB-Audio Virtual Cable)")
+        val headphones = mixerInfo("Headphones (USB Audio)")
+
+        val selected =
+            service.selectSpeakerMixerInfo(
+                mixers = arrayOf(portMixer, virtualCable, headphones),
+                excludedName = "CABLE Input (VB-Audio Virtual Cable)",
+                supportsPlayback = { it === headphones },
+            )
+
+        assertSame(headphones, selected)
+    }
+
+    /** Returns `null` when only the excluded virtual cable and default alias are present. */
+    @Test
+    fun `selectSpeakerMixerInfo returns null when no distinct speaker output exists`() {
+        val primaryAlias = mixerInfo("Primary Sound Driver")
+        val virtualCable = mixerInfo("CABLE Input (VB-Audio Virtual Cable)")
+
+        val selected =
+            service.selectSpeakerMixerInfo(
+                mixers = arrayOf(primaryAlias, virtualCable),
+                excludedName = "CABLE Input (VB-Audio Virtual Cable)",
+                supportsPlayback = { true },
+            )
+
+        assertNull(selected)
+    }
+
+    /** Skips the second stream cleanly when no output device distinct from the cable exists. */
+    @Test
+    fun `streamToDistinctSpeakers skips playback when only virtual cable and alias exist`() =
+        runTest {
+            val primaryAlias = mixerInfo("Primary Sound Driver")
+            val virtualCable = mixerInfo("CABLE Input (VB-Audio Virtual Cable)")
+            mockkStatic(AudioSystem::class)
+            try {
+                every { AudioSystem.getMixerInfo() } returns arrayOf(primaryAlias, virtualCable)
+
+                service.streamToDistinctSpeakers(
+                    audioData = ByteArray(0),
+                    sampleRate = 24000f,
+                    channels = 1,
+                    virtualAudioName = "CABLE Input (VB-Audio Virtual Cable)",
+                )
+
+                verify(exactly = 0) { AudioSystem.getMixer(any()) }
+                verify(exactly = 0) { AudioSystem.getLine(any()) }
+            } finally {
+                unmockkStatic(AudioSystem::class)
+            }
         }
 
     // ---------- streamAudio resource cleanup (intentionally not covered) ----------
