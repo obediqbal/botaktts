@@ -51,37 +51,13 @@ class TtsProvider(
      * Returns the shared service for the active profile, creating or synchronizing it on
      * [Dispatchers.IO] when needed.
      *
-     * Always acquires [mutex] so a caller never receives a stale backend service while a profile
-     * sync or backend switch is in flight. Concurrent callers share a single initialization.
+     * Always acquires [mutex] and re-checks the active backend and profile after any suspending
+     * sync or creation so a concurrent switch never causes a stale service to be returned.
      *
      * @return the ready-to-use service matching the active profile.
      * @throws Exception whatever the backend factory throws when initialization fails.
      */
-    suspend fun get(): TTSService =
-        mutex.withLock {
-            val activeBackend = readActiveBackend()
-            val activeProfileId = readActiveProfileId()
-            val cached = synchronized(cacheLock) { service?.takeIf { cachedBackendId == activeBackend } }
-            if (cached != null) {
-                if (cachedProfileId != activeProfileId) {
-                    withContext(Dispatchers.IO) { cached.syncFromActiveProfile() }
-                    synchronized(cacheLock) {
-                        if (service === cached) {
-                            cachedProfileId = activeProfileId
-                        }
-                    }
-                }
-                return@withLock cached
-            }
-            val startGen =
-                synchronized(cacheLock) {
-                    service = null
-                    cachedBackendId = null
-                    cachedProfileId = null
-                    ++generation
-                }
-            createAndCache(activeBackend, activeProfileId, startGen)
-        }
+    suspend fun get(): TTSService = getOrSync(forceSync = false)
 
     /**
      * Switches the active backend to [backendId], persists the selection, replaces the cached
@@ -111,34 +87,59 @@ class TtsProvider(
      * When a service is already cached for the active profile's backend, calls
      * [TTSService.syncFromActiveProfile] and returns it without recreating the backend or
      * refetching voices. Otherwise discards any cached service, advances the generation counter,
-     * and creates a fresh service for the active backend.
+     * and creates a fresh service for the active backend. Re-checks the active backend and profile
+     * after any suspending operation so concurrent switches converge to the latest profile.
      *
      * @return the ready-to-use [TTSService] aligned with the active profile.
      * @throws Exception whatever the backend factory throws when initialization fails.
      */
-    suspend fun syncWithActiveProfile(): TTSService =
+    suspend fun syncWithActiveProfile(): TTSService = getOrSync(forceSync = true)
+
+    /**
+     * Resolves a service matching the active backend and profile under [mutex], looping if either
+     * changes while syncing or constructing the service.
+     */
+    private suspend fun getOrSync(forceSync: Boolean): TTSService {
         mutex.withLock {
-            val activeBackend = readActiveBackend()
-            val activeProfileId = readActiveProfileId()
-            val cached = synchronized(cacheLock) { service?.takeIf { cachedBackendId == activeBackend } }
-            if (cached != null) {
-                withContext(Dispatchers.IO) { cached.syncFromActiveProfile() }
-                synchronized(cacheLock) {
-                    if (service === cached) {
-                        cachedProfileId = activeProfileId
+            var syncedOnce = false
+            while (true) {
+                val activeBackend = readActiveBackend()
+                val activeProfileId = readActiveProfileId()
+                val cached = synchronized(cacheLock) { service?.takeIf { cachedBackendId == activeBackend } }
+                if (cached != null) {
+                    val needsSync =
+                        (forceSync && !syncedOnce) ||
+                            synchronized(cacheLock) { cachedProfileId != activeProfileId }
+                    if (!needsSync) {
+                        return cached
                     }
+                    withContext(Dispatchers.IO) { cached.syncFromActiveProfile() }
+                    syncedOnce = true
+                    if (readActiveBackend() == activeBackend && readActiveProfileId() == activeProfileId) {
+                        synchronized(cacheLock) {
+                            if (service === cached) {
+                                cachedProfileId = activeProfileId
+                            }
+                        }
+                        return cached
+                    }
+                    continue
                 }
-                return@withLock cached
+                val startGen =
+                    synchronized(cacheLock) {
+                        service = null
+                        cachedBackendId = null
+                        cachedProfileId = null
+                        ++generation
+                    }
+                val created = createAndCache(activeBackend, activeProfileId, startGen)
+                if (readActiveBackend() == activeBackend && readActiveProfileId() == activeProfileId) {
+                    return created
+                }
+                syncedOnce = false
             }
-            val startGen =
-                synchronized(cacheLock) {
-                    service = null
-                    cachedBackendId = null
-                    cachedProfileId = null
-                    ++generation
-                }
-            createAndCache(activeBackend, activeProfileId, startGen)
         }
+    }
 
     /**
      * Discards any cached service so the next [get] creates a fresh instance.

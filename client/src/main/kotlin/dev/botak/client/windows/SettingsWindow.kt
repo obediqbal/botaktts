@@ -1013,10 +1013,10 @@ class SettingsWindow(
                         }
                     }
                     refreshInstalledPiperKeys()
-                    val stillSameProfile = ConfigService.userSettings.activeProfileId == initiatingProfileId
                     reloadActivePiperService(
-                        selectVoiceKey = if (stillSameProfile) selected.key else null,
-                        languageCode = if (stillSameProfile) selected.languageCode else null,
+                        selectVoiceKey = selected.key,
+                        languageCode = selected.languageCode,
+                        expectedProfileId = initiatingProfileId,
                     )
                     setPiperHint("Downloaded ${selected.key}.", Theme.muted)
                 } catch (e: CancellationException) {
@@ -1054,20 +1054,33 @@ class SettingsWindow(
             }
     }
 
-    /** Reloads the active [TTSService] voice cache when Piper is selected. */
+    /**
+     * Reloads the active [TTSService] voice cache when Piper is selected.
+     *
+     * Auto-selects [selectVoiceKey] only if [expectedProfileId] is still active when selection
+     * runs (after [TTSService.refreshVoices] finishes), so a profile switch during download or
+     * voice refresh cannot overwrite the newly active profile's voice.
+     */
     private suspend fun reloadActivePiperService(
         selectVoiceKey: String?,
         languageCode: String?,
+        expectedProfileId: String? = null,
     ) {
         val service = ttsService ?: ttsProvider.get()
         if (service.backendId != TtsBackendId.PIPER) return
         withContext(Dispatchers.IO) {
             service.refreshVoices()
             if (selectVoiceKey != null && languageCode != null) {
-                service.selectVoice(languageCode, selectVoiceKey)
+                service.selectVoice(languageCode, selectVoiceKey, expectedProfileId = expectedProfileId)
             }
         }
-        applyLoadedService(service)
+        val activeProfile = ConfigService.userSettings.activeProfile
+        if (loadJob?.isActive != true &&
+            service.backendId == activeProfile.backend &&
+            (expectedProfileId == null || activeProfile.id == expectedProfileId)
+        ) {
+            applyLoadedService(service)
+        }
     }
 
     /** Updates the progress bar during a Piper runtime or voice download. */

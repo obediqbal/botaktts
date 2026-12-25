@@ -253,17 +253,28 @@ class TTSService(
      *
      * The voice must exist for the given [languageCode]; otherwise an [IllegalArgumentException]
      * is thrown. The selection is persisted to user settings under the active backend id.
+     * When [expectedProfileId] is supplied, the selection is skipped if the active profile has
+     * changed before the lock is acquired.
      *
      * @param languageCode BCP-47 language code; defaults to the currently selected one.
      * @param voiceName Name of the voice; defaults to the currently selected one.
+     * @param expectedProfileId Optional profile id guard; when non-null and no longer active,
+     *   the call returns without modifying any profile.
      * @throws IllegalArgumentException if [voiceName] is not available for [languageCode].
      */
     fun selectVoice(
         languageCode: String = this.languageCode,
         voiceName: String = this.voiceName,
+        expectedProfileId: String? = null,
     ) {
         LOGGER.debug("Attempting to select voice for backend=${backend.id}, language=$languageCode, voiceName=$voiceName")
-        val targetProfile = ConfigService.withSettingsLock { it.activeProfile }
+        val targetProfile =
+            ConfigService.withSettingsLock { settings ->
+                if (expectedProfileId != null && settings.activeProfileId != expectedProfileId) {
+                    return@withSettingsLock null
+                }
+                settings.activeProfile
+            } ?: return
         val listVoices = fetchListVoices(languageCode)
         val voice = findVoiceByName(listVoices, voiceName)
         require(voice != null) { "Can't find $voiceName in $languageCode" }

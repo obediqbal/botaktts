@@ -245,7 +245,7 @@ class TtsProviderTest {
             // Release the Google sync so pendingGet can proceed.
             releaseSync.countDown()
 
-            assertSame(googleService, inFlightSync.await())
+            assertSame(piperService, inFlightSync.await())
             assertSame(piperService, pendingGet.await())
         }
 
@@ -273,5 +273,39 @@ class TtsProviderTest {
             assertSame(googleService, provider.get())
             assertEquals(1, calls.get())
             verify(exactly = 1) { googleService.syncFromActiveProfile() }
+        }
+
+    @Test
+    fun `get retries when backend switches to Piper during its own Google sync`() =
+        runBlocking {
+            val googleService = mockk<TTSService>(relaxed = true)
+            every { googleService.backendId } returns TtsBackendId.GOOGLE
+            val piperService = mockk<TTSService>(relaxed = true)
+            every { piperService.backendId } returns TtsBackendId.PIPER
+
+            var activeBackend = TtsBackendId.GOOGLE
+            var activeProfileId = "google-a"
+            every { googleService.syncFromActiveProfile() } answers {
+                // Simulate profile switching to Piper while get()'s own Google sync is running.
+                activeBackend = TtsBackendId.PIPER
+                activeProfileId = "piper-b"
+            }
+
+            val requested = mutableListOf<TtsBackendId>()
+            val provider =
+                TtsProvider(
+                    readActiveBackend = { activeBackend },
+                    persistActiveBackend = { activeBackend = it },
+                    readActiveProfileId = { activeProfileId },
+                ) { id ->
+                    requested.add(id)
+                    if (id == TtsBackendId.GOOGLE) googleService else piperService
+                }
+
+            assertSame(googleService, provider.get())
+            // Change profile id on Google so get() must run syncFromActiveProfile().
+            activeProfileId = "google-b"
+            assertSame(piperService, provider.get())
+            assertEquals(listOf(TtsBackendId.GOOGLE, TtsBackendId.PIPER), requested)
         }
 }
