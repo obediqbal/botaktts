@@ -29,6 +29,7 @@ import kotlin.math.min
 class AudioStreamService {
     companion object {
         private val LOGGER = LoggerFactory.getLogger(AudioStreamService::class.java)
+
         /**
          * Generic Windows DirectSound alias that forwards to the OS default output device.
          *
