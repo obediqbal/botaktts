@@ -528,6 +528,7 @@ class ConfigServiceTest {
         assertEquals(1.5f, migrated.volume)
         assertEquals(TtsBackendId.PIPER, migrated.backend)
         assertEquals(VoiceSelection("id-ID", "id_ID-news_tts-medium"), migrated.backendVoices["PIPER"])
+        assertEquals(VoiceSelection("id-ID", "id-ID-Wavenet-D"), migrated.backendVoices["GOOGLE"])
         assertEquals("legacy-key", loaded.googleApiKey)
         assertTrue(loaded.subtitlesEnabled)
     }
@@ -571,7 +572,7 @@ class ConfigServiceTest {
         assertEquals(false, ConfigService.loadUserSettings().subtitlesEnabled)
     }
 
-    /** Legacy settings JSON without backend fields defaults to Google Cloud and empty voice map. */
+    /** Legacy settings JSON without backend fields defaults to Google Cloud and preserves its voice. */
     @Test
     fun `settings json missing backend fields defaults to google`() {
         ConfigService.settingsFile.writeText(
@@ -579,7 +580,10 @@ class ConfigServiceTest {
         )
         val loaded = ConfigService.loadUserSettings()
         assertEquals(TtsBackendId.GOOGLE, loaded.activeProfile.backend)
-        assertTrue(loaded.activeProfile.backendVoices.isEmpty())
+        assertEquals(
+            VoiceSelection("id-ID", "id-ID-Chirp3-HD-Kore"),
+            loaded.activeProfile.backendVoices[TtsBackendId.GOOGLE.name],
+        )
         assertEquals("", loaded.googleApiKey)
     }
 
@@ -590,6 +594,59 @@ class ConfigServiceTest {
         ConfigService.saveUserSettings()
 
         assertEquals("test-api-key", ConfigService.loadUserSettings().googleApiKey)
+    }
+
+    /** Concurrent profile deletions and saves keep settings.json valid and consistent. */
+    @Test
+    fun `concurrent profile mutations and saves never corrupt settings file`() {
+        val live = ConfigService.userSettings
+        ConfigService.withSettingsLock {
+            it.profiles.clear()
+            val anchor = profile(id = "anchor", name = "Anchor")
+            it.profiles.add(anchor)
+            it.activeProfileId = anchor.id
+            repeat(8) { i ->
+                val p = profile(id = "p-$i", name = "Profile $i")
+                it.profiles.add(p)
+            }
+        }
+        ConfigService.saveUserSettings()
+
+        val errors = java.util.concurrent.CopyOnWriteArrayList<Throwable>()
+        val mutator =
+            Thread {
+                try {
+                    repeat(8) { i ->
+                        ConfigService.deleteProfile("p-$i")
+                    }
+                } catch (e: Throwable) {
+                    errors.add(e)
+                }
+            }
+        val saver =
+            Thread {
+                try {
+                    repeat(40) {
+                        ConfigService.saveUserSettings()
+                        val raw = ConfigService.settingsFile.readText()
+                        // Every observed on-disk version must be valid JSON.
+                        objectMapper.readTree(raw)
+                    }
+                } catch (e: Throwable) {
+                    errors.add(e)
+                }
+            }
+
+        mutator.start()
+        saver.start()
+        mutator.join()
+        saver.join()
+
+        assertTrue(errors.isEmpty(), "Unexpected concurrent errors: $errors")
+        val reloaded = ConfigService.loadUserSettings()
+        assertEquals(1, reloaded.profiles.size)
+        assertEquals("anchor", reloaded.activeProfileId)
+        assertEquals(listOf("anchor"), live.profiles.map { it.id })
     }
 
     /** Saved settings file is restricted to owner read/write on POSIX filesystems. */

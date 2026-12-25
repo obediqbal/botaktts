@@ -57,7 +57,7 @@ class AudioStreamService {
 
     /** Persists the current [volumeFactor] to the active profile in user settings. */
     fun persistVolumeFactor() {
-        activeProfile.volume = volumeFactor
+        ConfigService.withSettingsLock { it.activeProfile.volume = volumeFactor }
         ConfigService.saveUserSettings()
     }
 

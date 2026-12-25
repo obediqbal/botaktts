@@ -142,7 +142,7 @@ class TTSService(
         set(value) {
             validatePitch(value)
             pitchValue = value
-            activeProfile.pitch = value
+            ConfigService.withSettingsLock { it.activeProfile.pitch = value }
             ConfigService.saveUserSettings()
             LOGGER.info("Set pitch to $pitchValue")
         }
@@ -156,7 +156,7 @@ class TTSService(
         set(value) {
             validateSpeed(value)
             speedValue = value
-            activeProfile.speed = value
+            ConfigService.withSettingsLock { it.activeProfile.speed = value }
             ConfigService.saveUserSettings()
             LOGGER.info("Set speed to $speedValue")
         }
@@ -189,21 +189,31 @@ class TTSService(
     }
 
     init {
-        reconcileSelection(getAllVoices(), preferredSelectionFor(activeProfile), onlyPersistIfChanged = true)
+        val (profile, preferred) =
+            ConfigService.withSettingsLock { settings ->
+                val current = settings.activeProfile
+                current to preferredSelectionFor(current)
+            }
+        reconcileSelection(getAllVoices(), profile, preferred, onlyPersistIfChanged = true)
     }
 
     /**
      * Refreshes in-memory pitch, speed, and voice selection from the currently active profile
      * using the cached voice list without refetching voices or writing unchanged values to disk.
      *
-     * Persists only if the profile's preferred voice is unavailable and falls back to another
-     * voice in the cache.
+     * Captures the target profile once so a concurrent profile switch cannot redirect fallback
+     * persistence to the newly active profile. Persists only if the captured profile's preferred
+     * voice is unavailable and falls back to another voice in the cache.
      */
     fun syncFromActiveProfile() {
-        val profile = activeProfile
-        pitchValue = profile.pitch
-        speedValue = profile.speed
-        reconcileSelection(getAllVoices(), preferredSelectionFor(profile), onlyPersistIfChanged = true)
+        val (profile, preferred) =
+            ConfigService.withSettingsLock { settings ->
+                val current = settings.activeProfile
+                pitchValue = current.pitch
+                speedValue = current.speed
+                current to preferredSelectionFor(current)
+            }
+        reconcileSelection(getAllVoices(), profile, preferred, onlyPersistIfChanged = true)
     }
 
     /**
@@ -211,19 +221,24 @@ class TTSService(
      * voice if it still exists or falling back to the first available voice.
      */
     fun refreshVoices() {
+        val (profile, current) =
+            ConfigService.withSettingsLock { settings ->
+                val active = settings.activeProfile
+                val preferred =
+                    if (languageCode.isNotBlank() && voiceName.isNotBlank()) {
+                        VoiceSelection(languageCode, voiceName)
+                    } else {
+                        preferredSelectionFor(active)
+                    }
+                active to preferred
+            }
         val voices =
             synchronized(voicesLock) {
                 allVoicesCache = null
                 LOGGER.debug("Fetching all voices from ${backend.id}...")
                 backend.listVoices().also { allVoicesCache = it }
             }
-        val current =
-            if (languageCode.isNotBlank() && voiceName.isNotBlank()) {
-                VoiceSelection(languageCode, voiceName)
-            } else {
-                preferredSelectionFor(activeProfile)
-            }
-        reconcileSelection(voices, current, onlyPersistIfChanged = true)
+        reconcileSelection(voices, profile, current, onlyPersistIfChanged = true)
     }
 
     /**
@@ -248,11 +263,12 @@ class TTSService(
         voiceName: String = this.voiceName,
     ) {
         LOGGER.debug("Attempting to select voice for backend=${backend.id}, language=$languageCode, voiceName=$voiceName")
+        val targetProfile = ConfigService.withSettingsLock { it.activeProfile }
         val listVoices = fetchListVoices(languageCode)
         val voice = findVoiceByName(listVoices, voiceName)
         require(voice != null) { "Can't find $voiceName in $languageCode" }
 
-        applyAndPersistSelection(VoiceSelection(languageCode, voiceName))
+        applyAndPersistSelection(VoiceSelection(languageCode, voiceName), targetProfile)
         LOGGER.info("Selected voice $voiceName (${backend.id})")
     }
 
@@ -298,19 +314,22 @@ class TTSService(
      */
     fun fetchListVoices(languageCode: String = this.languageCode): List<Voice> = filterVoicesByLanguage(getAllVoices(), languageCode)
 
-    /** Resolves and applies an initial or refreshed selection without failing on empty lists. */
+    /** Resolves and applies an initial or refreshed selection onto [targetProfile] without failing on empty lists. */
     private fun reconcileSelection(
         voices: List<Voice>,
+        targetProfile: ConfigService.Profile,
         preferred: VoiceSelection?,
         onlyPersistIfChanged: Boolean = false,
     ) {
         val resolved = resolveInitialVoice(voices, preferred)
         if (resolved == null) {
-            languageCode = ""
-            voiceName = ""
+            if (ConfigService.withSettingsLock { it.activeProfileId == targetProfile.id }) {
+                languageCode = ""
+                voiceName = ""
+            }
             return
         }
-        applyAndPersistSelection(resolved, onlyPersistIfChanged = onlyPersistIfChanged)
+        applyAndPersistSelection(resolved, targetProfile, onlyPersistIfChanged = onlyPersistIfChanged)
     }
 
     /** Returns the preferred voice selection stored on [profile] for this service's backend. */
@@ -322,25 +341,37 @@ class TTSService(
                 null
             }
 
-    /** Stores [selection] in memory and persists it on the active profile under the active backend id. */
+    /**
+     * Persists [selection] onto [targetProfile] under this service's backend id and updates
+     * in-memory fields only if [targetProfile] is still the active profile.
+     */
     private fun applyAndPersistSelection(
         selection: VoiceSelection,
+        targetProfile: ConfigService.Profile,
         onlyPersistIfChanged: Boolean = false,
     ) {
-        val profile = activeProfile
-        languageCode = selection.languageCode
-        voiceName = selection.voiceName
-        val previous = profile.backendVoices[backend.id.name]
-        val primaryUnchanged =
-            backend.id != profile.backend ||
-                (profile.languageCode == selection.languageCode && profile.voiceName == selection.voiceName)
-        val changed = previous != selection || !primaryUnchanged
-        if (!onlyPersistIfChanged || changed) {
-            profile.backendVoices[backend.id.name] = selection
-            if (backend.id == profile.backend) {
-                profile.languageCode = selection.languageCode
-                profile.voiceName = selection.voiceName
+        var shouldSave = false
+        ConfigService.withSettingsLock { settings ->
+            if (settings.activeProfileId == targetProfile.id) {
+                languageCode = selection.languageCode
+                voiceName = selection.voiceName
             }
+            val persistedTarget = settings.profiles.firstOrNull { it.id == targetProfile.id } ?: return@withSettingsLock
+            val previous = persistedTarget.backendVoices[backend.id.name]
+            val primaryUnchanged =
+                backend.id != persistedTarget.backend ||
+                    (persistedTarget.languageCode == selection.languageCode && persistedTarget.voiceName == selection.voiceName)
+            val changed = previous != selection || !primaryUnchanged
+            if (!onlyPersistIfChanged || changed) {
+                persistedTarget.backendVoices[backend.id.name] = selection
+                if (backend.id == persistedTarget.backend) {
+                    persistedTarget.languageCode = selection.languageCode
+                    persistedTarget.voiceName = selection.voiceName
+                }
+                shouldSave = true
+            }
+        }
+        if (shouldSave) {
             ConfigService.saveUserSettings()
         }
     }

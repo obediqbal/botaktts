@@ -6,8 +6,10 @@ import com.fasterxml.jackson.databind.ObjectMapper
 import com.typesafe.config.ConfigFactory
 import org.slf4j.LoggerFactory
 import java.io.File
+import java.nio.file.AtomicMoveNotSupportedException
 import java.nio.file.Files
 import java.nio.file.Paths
+import java.nio.file.StandardCopyOption
 import java.nio.file.attribute.PosixFileAttributeView
 import java.nio.file.attribute.PosixFilePermission
 import java.nio.file.attribute.PosixFilePermissions
@@ -31,6 +33,8 @@ object ConfigService {
     private val LOGGER by lazy { LoggerFactory.getLogger(ConfigService::class.java) }
     private val objectMapper = ObjectMapper()
     private val OWNER_READ_WRITE = setOf(PosixFilePermission.OWNER_READ, PosixFilePermission.OWNER_WRITE)
+    private val settingsLock = Any()
+    private val fileWriteLock = Any()
 
     /** Display name assigned to the default profile created on first launch or legacy migration. */
     const val DEFAULT_PROFILE_NAME = "Default"
@@ -150,6 +154,17 @@ object ConfigService {
     }
 
     /**
+     * Runs [block] while holding the in-memory settings lock so profile reads and mutations do
+     * not race with serialization snapshots.
+     *
+     * Lock ordering invariant: never call [saveUserSettings] from inside [block].
+     *
+     * @param block Action to run against [userSettings].
+     * @return the value returned by [block].
+     */
+    internal fun <T> withSettingsLock(block: (UserSettings) -> T): T = synchronized(settingsLock) { block(userSettings) }
+
+    /**
      * Creates a new voice profile by copying settings from [copyFrom], persists it, and optionally
      * activates it.
      *
@@ -166,27 +181,30 @@ object ConfigService {
         copyFrom: Profile = userSettings.activeProfile,
         activate: Boolean = true,
     ): Profile {
-        val trimmed = name.trim()
-        require(trimmed.isNotEmpty()) { "Profile name cannot be blank" }
-        require(userSettings.profiles.none { it.name.equals(trimmed, ignoreCase = true) }) {
-            "A profile named '$trimmed' already exists"
-        }
         val profile =
-            Profile(
-                id = UUID.randomUUID().toString(),
-                name = trimmed,
-                backend = copyFrom.backend,
-                languageCode = copyFrom.languageCode,
-                voiceName = copyFrom.voiceName,
-                pitch = copyFrom.pitch,
-                speed = copyFrom.speed,
-                volume = copyFrom.volume,
-                backendVoices = copyFrom.backendVoices.toMutableMap(),
-            )
-        userSettings.profiles.add(profile)
-        if (activate) {
-            userSettings.activeProfileId = profile.id
-        }
+            synchronized(settingsLock) {
+                val trimmed = name.trim()
+                require(trimmed.isNotEmpty()) { "Profile name cannot be blank" }
+                require(userSettings.profiles.none { it.name.equals(trimmed, ignoreCase = true) }) {
+                    "A profile named '$trimmed' already exists"
+                }
+                Profile(
+                    id = UUID.randomUUID().toString(),
+                    name = trimmed,
+                    backend = copyFrom.backend,
+                    languageCode = copyFrom.languageCode,
+                    voiceName = copyFrom.voiceName,
+                    pitch = copyFrom.pitch,
+                    speed = copyFrom.speed,
+                    volume = copyFrom.volume,
+                    backendVoices = copyFrom.backendVoices.toMutableMap(),
+                ).also {
+                    userSettings.profiles.add(it)
+                    if (activate) {
+                        userSettings.activeProfileId = it.id
+                    }
+                }
+            }
         saveUserSettings()
         return profile
     }
@@ -206,14 +224,18 @@ object ConfigService {
         newName: String,
     ): Profile {
         val profile =
-            userSettings.profiles.firstOrNull { it.id == profileId }
-                ?: throw IllegalArgumentException("Profile not found: $profileId")
-        val trimmed = newName.trim()
-        require(trimmed.isNotEmpty()) { "Profile name cannot be blank" }
-        require(userSettings.profiles.none { it.id != profileId && it.name.equals(trimmed, ignoreCase = true) }) {
-            "A profile named '$trimmed' already exists"
-        }
-        profile.name = trimmed
+            synchronized(settingsLock) {
+                val existing =
+                    userSettings.profiles.firstOrNull { it.id == profileId }
+                        ?: throw IllegalArgumentException("Profile not found: $profileId")
+                val trimmed = newName.trim()
+                require(trimmed.isNotEmpty()) { "Profile name cannot be blank" }
+                require(userSettings.profiles.none { it.id != profileId && it.name.equals(trimmed, ignoreCase = true) }) {
+                    "A profile named '$trimmed' already exists"
+                }
+                existing.name = trimmed
+                existing
+            }
         saveUserSettings()
         return profile
     }
@@ -230,16 +252,20 @@ object ConfigService {
      *   [profileId].
      */
     fun deleteProfile(profileId: String): Profile {
-        require(userSettings.profiles.size > 1) { "Cannot delete the last remaining profile" }
-        val index = userSettings.profiles.indexOfFirst { it.id == profileId }
-        require(index >= 0) { "Profile not found: $profileId" }
-        val wasActive = userSettings.activeProfileId == profileId
-        userSettings.profiles.removeAt(index)
-        if (wasActive) {
-            userSettings.activeProfileId = userSettings.profiles.first().id
-        }
+        val nextActive =
+            synchronized(settingsLock) {
+                require(userSettings.profiles.size > 1) { "Cannot delete the last remaining profile" }
+                val index = userSettings.profiles.indexOfFirst { it.id == profileId }
+                require(index >= 0) { "Profile not found: $profileId" }
+                val wasActive = userSettings.activeProfileId == profileId
+                userSettings.profiles.removeAt(index)
+                if (wasActive) {
+                    userSettings.activeProfileId = userSettings.profiles.first().id
+                }
+                userSettings.activeProfile
+            }
         saveUserSettings()
-        return userSettings.activeProfile
+        return nextActive
     }
 
     /**
@@ -251,11 +277,28 @@ object ConfigService {
      */
     fun setActiveProfile(profileId: String): Profile {
         val profile =
-            userSettings.profiles.firstOrNull { it.id == profileId }
-                ?: throw IllegalArgumentException("Profile not found: $profileId")
-        userSettings.activeProfileId = profile.id
+            synchronized(settingsLock) {
+                val target =
+                    userSettings.profiles.firstOrNull { it.id == profileId }
+                        ?: throw IllegalArgumentException("Profile not found: $profileId")
+                userSettings.activeProfileId = target.id
+                target
+            }
         saveUserSettings()
         return profile
+    }
+
+    /**
+     * Sets the active profile's speech synthesis [backend] under the settings lock and persists
+     * the change.
+     *
+     * @param backend Backend identifier to assign to the active profile.
+     */
+    fun setActiveProfileBackend(backend: TtsBackendId) {
+        synchronized(settingsLock) {
+            userSettings.activeProfile.backend = backend
+        }
+        saveUserSettings()
     }
 
     /** Builds a default [UserSettings] with a single [DEFAULT_PROFILE_NAME] profile from `application.conf`. */
@@ -399,13 +442,22 @@ object ConfigService {
         }
 
         // Legacy flat settings.json: migrate top-level voice settings into a single Default profile.
+        val legacyLanguageCode = root.requiredField("languageCode").string("languageCode")
+        val legacyVoiceName = root.requiredField("voiceName").string("voiceName")
+        val migratedBackendVoices = root.parseBackendVoices()
+        // In legacy flat settings, top-level languageCode/voiceName only updated for Google Cloud.
+        // Preserve them under GOOGLE so loading Piper first does not erase the saved Google voice.
+        if (!migratedBackendVoices.containsKey(TtsBackendId.GOOGLE.name)) {
+            migratedBackendVoices[TtsBackendId.GOOGLE.name] =
+                VoiceSelection(languageCode = legacyLanguageCode, voiceName = legacyVoiceName)
+        }
         val migratedProfile =
             Profile(
                 id = UUID.randomUUID().toString(),
                 name = DEFAULT_PROFILE_NAME,
                 backend = root.parseBackend(),
-                languageCode = root.requiredField("languageCode").string("languageCode"),
-                voiceName = root.requiredField("voiceName").string("voiceName"),
+                languageCode = legacyLanguageCode,
+                voiceName = legacyVoiceName,
                 pitch = root.requiredField("pitch").number("pitch").coerceIn(MIN_PITCH, MAX_PITCH),
                 speed = root.requiredField("speed").number("speed").coerceIn(MIN_SPEED, MAX_SPEED),
                 volume =
@@ -414,7 +466,7 @@ object ConfigService {
                         .number("volume")
                         .toFloat()
                         .coerceIn(MIN_VOLUME, MAX_VOLUME),
-                backendVoices = root.parseBackendVoices(),
+                backendVoices = migratedBackendVoices,
             )
         return UserSettings(
             activeProfileId = migratedProfile.id,
@@ -426,30 +478,63 @@ object ConfigService {
     }
 
     /**
-     * Persists the current [userSettings] to the settings file as pretty-printed JSON and restricts
-     * file permissions to the current owner where supported (since it may contain an API key).
+     * Persists a snapshot of the current [userSettings] to the settings file as pretty-printed
+     * JSON using an atomic temp-file replacement, and restricts file permissions to the current
+     * owner where supported (since it may contain an API key).
+     *
+     * Serializes mutations and disk writes so concurrent profile changes cannot corrupt the file.
      * Failures are logged but not rethrown.
      */
     fun saveUserSettings() {
+        var tempFile: File? = null
         try {
-            createRestrictedFileIfMissing(settingsFile)
-            objectMapper.writerWithDefaultPrettyPrinter().writeValue(settingsFile, userSettings)
-            restrictToOwner(settingsFile)
-            LOGGER.info("Saved user settings to ${settingsFile.absolutePath}")
+            synchronized(fileWriteLock) {
+                val jsonBytes =
+                    synchronized(settingsLock) {
+                        objectMapper.writerWithDefaultPrettyPrinter().writeValueAsBytes(snapshotUserSettings())
+                    }
+                val targetPath = settingsFile.toPath()
+                val parent = targetPath.parent ?: Paths.get(".").toAbsolutePath().normalize()
+                val tempPath =
+                    if (Files.getFileAttributeView(parent, PosixFileAttributeView::class.java) != null) {
+                        Files.createTempFile(parent, settingsFile.name, ".tmp", PosixFilePermissions.asFileAttribute(OWNER_READ_WRITE))
+                    } else {
+                        Files.createTempFile(parent, settingsFile.name, ".tmp")
+                    }
+                val createdTemp = tempPath.toFile()
+                tempFile = createdTemp
+                Files.write(tempPath, jsonBytes)
+                restrictToOwner(createdTemp)
+                try {
+                    Files.move(tempPath, targetPath, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE)
+                } catch (_: AtomicMoveNotSupportedException) {
+                    Files.move(tempPath, targetPath, StandardCopyOption.REPLACE_EXISTING)
+                }
+                restrictToOwner(settingsFile)
+                tempFile = null
+                LOGGER.info("Saved user settings to ${settingsFile.absolutePath}")
+            }
         } catch (e: Exception) {
             LOGGER.error("Failed to save user settings: ${e.message}")
+        } finally {
+            tempFile?.let { file ->
+                try {
+                    Files.deleteIfExists(file.toPath())
+                } catch (_: Exception) {
+                    // Best-effort cleanup of temp file.
+                }
+            }
         }
     }
 
-    /** Creates [file] with owner-only POSIX permissions when it does not yet exist and POSIX is supported. */
-    private fun createRestrictedFileIfMissing(file: File) {
-        val path = file.toPath()
-        if (Files.exists(path)) return
-        val parent = path.parent
-        if (parent != null && Files.getFileAttributeView(parent, PosixFileAttributeView::class.java) != null) {
-            Files.createFile(path, PosixFilePermissions.asFileAttribute(OWNER_READ_WRITE))
-        }
-    }
+    /** Returns a deep copy of [userSettings] for thread-safe serialization. Caller must hold [settingsLock]. */
+    private fun snapshotUserSettings(): UserSettings =
+        userSettings.copy(
+            profiles =
+                userSettings.profiles
+                    .map { it.copy(backendVoices = it.backendVoices.toMutableMap()) }
+                    .toMutableList(),
+        )
 
     /** Tightens [file] permissions so only the owning user can read or write it. */
     private fun restrictToOwner(file: File) {

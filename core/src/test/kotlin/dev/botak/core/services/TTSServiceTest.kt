@@ -362,7 +362,20 @@ class TTSServiceTest {
         val tempFile = kotlin.io.path.createTempFile("tts-service-nopersist", ".json").toFile()
         tempFile.delete()
         ConfigService.settingsFile = tempFile
-        ConfigService.userSettings.activeProfile.backendVoices["PIPER"] = VoiceSelection("id-ID", "id_ID-news_tts-medium")
+        val piperProfile =
+            ConfigService.Profile(
+                id = "piper-nopersist",
+                name = "Piper",
+                backend = TtsBackendId.PIPER,
+                languageCode = "id-ID",
+                voiceName = "id_ID-news_tts-medium",
+                backendVoices = mutableMapOf("PIPER" to VoiceSelection("id-ID", "id_ID-news_tts-medium")),
+            )
+        ConfigService.withSettingsLock { settings ->
+            settings.profiles.clear()
+            settings.profiles.add(piperProfile)
+            settings.activeProfileId = piperProfile.id
+        }
         try {
             val fakeBackend =
                 object : TtsBackend {
@@ -538,6 +551,81 @@ class TTSServiceTest {
             ConfigService.userSettings.profiles.clear()
             ConfigService.userSettings.profiles.addAll(originalProfiles)
             ConfigService.userSettings.activeProfileId = originalActiveId
+            ConfigService.settingsFile = originalSettingsFile
+            tempFile.delete()
+        }
+    }
+
+    @Test
+    fun `TTSService refreshVoices persists fallback to the captured profile after concurrent switch`() {
+        val originalSettingsFile = ConfigService.settingsFile
+        val originalProfiles = ConfigService.userSettings.profiles.map { it.copy(backendVoices = it.backendVoices.toMutableMap()) }
+        val originalActiveId = ConfigService.userSettings.activeProfileId
+        val tempFile = kotlin.io.path.createTempFile("tts-service-race", ".json").toFile()
+        tempFile.delete()
+        ConfigService.settingsFile = tempFile
+        val profileA =
+            ConfigService.Profile(
+                id = "a",
+                name = "A",
+                backend = TtsBackendId.PIPER,
+                languageCode = "id-ID",
+                voiceName = "id_ID-old",
+                backendVoices = mutableMapOf("PIPER" to VoiceSelection("id-ID", "id_ID-old")),
+            )
+        val profileB =
+            ConfigService.Profile(
+                id = "b",
+                name = "B",
+                backend = TtsBackendId.PIPER,
+                languageCode = "en-US",
+                voiceName = "en_US-keep",
+                backendVoices = mutableMapOf("PIPER" to VoiceSelection("en-US", "en_US-keep")),
+            )
+        ConfigService.withSettingsLock { settings ->
+            settings.profiles.clear()
+            settings.profiles.addAll(listOf(profileA, profileB))
+            settings.activeProfileId = profileA.id
+        }
+        try {
+            var switchOnList = false
+            var availableVoices = listOf(voice("id_ID-old", listOf("id-ID")))
+            val fakeBackend =
+                object : TtsBackend {
+                    override val id: TtsBackendId = TtsBackendId.PIPER
+
+                    override fun voiceCapabilities(voiceName: String): VoiceCapabilities =
+                        VoiceCapabilities(supportsSpeed = true, supportsPitch = false)
+
+                    override fun listVoices(): List<Voice> {
+                        if (switchOnList) {
+                            // Simulate user switching to profile B mid-refresh.
+                            ConfigService.withSettingsLock { it.activeProfileId = profileB.id }
+                        }
+                        return availableVoices
+                    }
+
+                    override fun synthesize(request: SynthesisRequest): SynthesizedAudio = SynthesizedAudio(ByteArray(0), 22050)
+                }
+
+            val service = TTSService(fakeBackend)
+            assertEquals("id_ID-old", service.voiceName)
+
+            availableVoices = listOf(voice("id_ID-fallback", listOf("id-ID")), voice("en_US-keep", listOf("en-US")))
+            switchOnList = true
+            service.refreshVoices()
+
+            // Fallback from profile A must persist to A, never overwrite profile B.
+            assertEquals("id_ID-fallback", profileA.voiceName)
+            assertEquals(VoiceSelection("id-ID", "id_ID-fallback"), profileA.backendVoices["PIPER"])
+            assertEquals("en_US-keep", profileB.voiceName)
+            assertEquals(VoiceSelection("en-US", "en_US-keep"), profileB.backendVoices["PIPER"])
+        } finally {
+            ConfigService.withSettingsLock { settings ->
+                settings.profiles.clear()
+                settings.profiles.addAll(originalProfiles)
+                settings.activeProfileId = originalActiveId
+            }
             ConfigService.settingsFile = originalSettingsFile
             tempFile.delete()
         }

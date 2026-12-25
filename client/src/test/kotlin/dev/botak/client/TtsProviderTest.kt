@@ -203,4 +203,75 @@ class TtsProviderTest {
             assertEquals(listOf(TtsBackendId.GOOGLE, TtsBackendId.PIPER), requested)
             verify(exactly = 0) { googleService.syncFromActiveProfile() }
         }
+
+    @Test
+    fun `get waits for in-flight sync and returns service for newly active backend`() =
+        runBlocking {
+            val googleService = mockk<TTSService>(relaxed = true)
+            every { googleService.backendId } returns TtsBackendId.GOOGLE
+            val piperService = mockk<TTSService>(relaxed = true)
+            every { piperService.backendId } returns TtsBackendId.PIPER
+
+            val syncEntered = CountDownLatch(1)
+            val releaseSync = CountDownLatch(1)
+            every { googleService.syncFromActiveProfile() } answers {
+                syncEntered.countDown()
+                assertEquals(true, releaseSync.await(5, TimeUnit.SECONDS))
+            }
+
+            var activeBackend = TtsBackendId.GOOGLE
+            var activeProfileId = "google-1"
+            val provider =
+                TtsProvider(
+                    readActiveBackend = { activeBackend },
+                    persistActiveBackend = { activeBackend = it },
+                    readActiveProfileId = { activeProfileId },
+                ) { id ->
+                    if (id == TtsBackendId.GOOGLE) googleService else piperService
+                }
+
+            // Warm cache with Google.
+            assertSame(googleService, provider.get())
+
+            // Start an in-flight sync holding the mutex on Google.
+            val inFlightSync = async(Dispatchers.Default) { provider.syncWithActiveProfile() }
+            assertEquals(true, syncEntered.await(5, TimeUnit.SECONDS))
+
+            // User switches to Piper while sync holds the mutex.
+            activeBackend = TtsBackendId.PIPER
+            activeProfileId = "piper-1"
+
+            val pendingGet = async(Dispatchers.Default) { provider.get() }
+            // Release the Google sync so pendingGet can proceed.
+            releaseSync.countDown()
+
+            assertSame(googleService, inFlightSync.await())
+            assertSame(piperService, pendingGet.await())
+        }
+
+    @Test
+    fun `get syncs cached service when active profile id changes on same backend`() =
+        runBlocking {
+            val googleService = mockk<TTSService>(relaxed = true)
+            every { googleService.backendId } returns TtsBackendId.GOOGLE
+            var activeProfileId = "google-a"
+            val calls = AtomicInteger()
+            val provider =
+                TtsProvider(
+                    readActiveBackend = { TtsBackendId.GOOGLE },
+                    persistActiveBackend = {},
+                    readActiveProfileId = { activeProfileId },
+                ) {
+                    calls.incrementAndGet()
+                    googleService
+                }
+
+            assertSame(googleService, provider.get())
+            verify(exactly = 0) { googleService.syncFromActiveProfile() }
+
+            activeProfileId = "google-b"
+            assertSame(googleService, provider.get())
+            assertEquals(1, calls.get())
+            verify(exactly = 1) { googleService.syncFromActiveProfile() }
+        }
 }

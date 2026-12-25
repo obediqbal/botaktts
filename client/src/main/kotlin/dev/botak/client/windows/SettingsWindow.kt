@@ -999,6 +999,7 @@ class SettingsWindow(
     private fun downloadSelectedPiperVoice() {
         val selected = piperCatalogBox.selectedItem as? PiperVoiceInfo ?: return
         if (piperJob?.isActive == true) return
+        val initiatingProfileId = ConfigService.userSettings.activeProfileId
         piperJob =
             scope.launch {
                 var finished = false
@@ -1012,7 +1013,11 @@ class SettingsWindow(
                         }
                     }
                     refreshInstalledPiperKeys()
-                    reloadActivePiperService(selectVoiceKey = selected.key, languageCode = selected.languageCode)
+                    val stillSameProfile = ConfigService.userSettings.activeProfileId == initiatingProfileId
+                    reloadActivePiperService(
+                        selectVoiceKey = if (stillSameProfile) selected.key else null,
+                        languageCode = if (stillSameProfile) selected.languageCode else null,
+                    )
                     setPiperHint("Downloaded ${selected.key}.", Theme.muted)
                 } catch (e: CancellationException) {
                     throw e
